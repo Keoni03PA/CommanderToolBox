@@ -97,6 +97,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.FileNotFoundException
 import java.net.HttpURLConnection
 import java.net.URL
@@ -108,6 +109,7 @@ private const val SCRYFALL_BULK_URL =
     "https://data.scryfall.io/oracle-cards/oracle-cards-default.json"
 private const val LOCAL_ASSETS_FOLDER = "cards_db"
 private const val TOTAL_ASSET_CHUNKS = 33
+private const val DEFAULT_ASSET_BG_PATH = "backgrounds/default_bg.jpg"
 private const val DEFAULT_SCRYFALL_BG_URL =
     "https://cards.scryfall.io/border_crop/front/c/f/cf3a5253-1463-47e3-8a0a-da3d6b677a28.jpg?1562639752"
 private const val INITIAL_COMMANDER_SCORE = 40
@@ -124,6 +126,98 @@ private fun buildExplicitAssetChunkPaths(
         "$folderName/cards_$padded.json"
     }
 }
+
+private fun formatNetworkErrorMessage(throwable: Throwable): String {
+    var current: Throwable? = throwable
+    while (current != null) {
+        if (current is SecurityException) {
+            return "Security Exception: ${current.localizedMessage ?: "permesso di rete negato"}"
+        }
+        current = current.cause
+    }
+    val detail = throwable.localizedMessage?.takeIf { it.isNotBlank() } ?: throwable.javaClass.simpleName
+    return "Errore di connessione: $detail"
+}
+
+private fun extractMoxfieldDeckId(input: String): String? {
+    val trimmed = input.trim()
+    if (trimmed.isEmpty()) return null
+    val regex = Regex("""moxfield\.com/decks/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+    val match = regex.find(trimmed)
+    if (match != null) return match.groupValues[1]
+    if (!trimmed.contains("/") && !trimmed.contains(" ") && !trimmed.contains("\n") && trimmed.matches(Regex("""[A-Za-z0-9_-]{6,}"""))) {
+        return trimmed
+    }
+    return null
+}
+
+private suspend fun fetchMoxfieldDecklistText(deckIdOrUrl: String): Result<Pair<String?, String>> =
+    withContext(Dispatchers.IO) {
+        val deckId = extractMoxfieldDeckId(deckIdOrUrl)
+            ?: return@withContext Result.failure(IllegalArgumentException("Link o ID Moxfield non valido"))
+
+        var connection: HttpURLConnection? = null
+        try {
+            val apiUrl = "https://api2.moxfield.com/v3/decks/all/$deckId"
+            connection = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15000
+                readTimeout = 20000
+                instanceFollowRedirects = true
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Android) CommanderToolbox/1.0")
+                setRequestProperty("Accept", "application/json")
+            }
+
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
+                return@withContext Result.failure(
+                    IllegalStateException("Errore HTTP ${connection.responseCode} da Moxfield")
+                )
+            }
+
+            val rawJson = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val root = JSONObject(rawJson)
+            val deckName = root.optString("name").takeIf { it.isNotBlank() }
+
+            val lines = mutableListOf<String>()
+
+            fun appendBoard(boardObj: JSONObject?) {
+                if (boardObj == null) return
+                val keys = boardObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val entryObj = boardObj.optJSONObject(key) ?: continue
+                    val qty = entryObj.optInt("quantity", 1).coerceAtLeast(1)
+                    val cardObj = entryObj.optJSONObject("card")
+                    val cardName = cardObj?.optString("name")?.takeIf { it.isNotBlank() }
+                        ?: entryObj.optString("cardName").takeIf { it.isNotBlank() }
+                    if (!cardName.isNullOrBlank()) {
+                        lines.add("$qty $cardName")
+                    }
+                }
+            }
+
+            appendBoard(root.optJSONObject("commanders"))
+            appendBoard(root.optJSONObject("companions"))
+            appendBoard(root.optJSONObject("mainboard"))
+
+            val boardsObj = root.optJSONObject("boards")
+            if (boardsObj != null) {
+                appendBoard(boardsObj.optJSONObject("commanders"))
+                appendBoard(boardsObj.optJSONObject("companions"))
+                appendBoard(boardsObj.optJSONObject("mainboard"))
+            }
+
+            if (lines.isEmpty()) {
+                return@withContext Result.failure(IllegalStateException("Nessuna carta trovata nel deck Moxfield"))
+            }
+
+            Result.success(deckName to lines.joinToString("\n"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            connection?.disconnect()
+        }
+    }
 
 enum class AppPage(val title: String, val navIndexLabel: String) {
     DECKS("Deck & Analisi", "1"),
@@ -148,6 +242,7 @@ data class UserCollection(
 )
 
 enum class BackgroundMode {
+    ASSET_IMAGE,
     CLASSIC_GRADIENT,
     SCRYFALL_URL,
     DEVICE_IMAGE
@@ -162,7 +257,8 @@ enum class ClassicPalette(val label: String, val topColor: Color, val bottomColo
 }
 
 data class BackgroundSettings(
-    val mode: BackgroundMode = BackgroundMode.CLASSIC_GRADIENT,
+    val mode: BackgroundMode = BackgroundMode.ASSET_IMAGE,
+    val assetImagePath: String = DEFAULT_ASSET_BG_PATH,
     val palette: ClassicPalette = ClassicPalette.OBSIDIAN,
     val scryfallUrl: String = DEFAULT_SCRYFALL_BG_URL,
     val deviceImageUri: String = ""
@@ -276,12 +372,57 @@ private fun parsePriceValue(raw: String?): Double {
     return cleaned.toDoubleOrNull() ?: 0.0
 }
 
+private fun extractDynamicPriceFromCard(card: CardEntity, vararg keys: String): String? {
+    return try {
+        val field = card.javaClass.declaredFields.firstOrNull { f ->
+            keys.any { k -> f.name.equals(k, ignoreCase = true) }
+        }
+        if (field != null) {
+            field.isAccessible = true
+            val value = field.get(card)?.toString()?.trim()
+            if (!value.isNullOrBlank() && !value.equals("N/D", ignoreCase = true) && value != "null") {
+                value
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun resolvePriceEur(card: CardEntity): String {
+    val direct = card.priceEur.trim()
+    if (direct.isNotBlank() && !direct.equals("N/D", ignoreCase = true) && parsePriceValue(direct) > 0.0) {
+        return direct
+    }
+    return extractDynamicPriceFromCard(card, "priceEur", "eur", "price_eur") ?: "N/D"
+}
+
+private fun resolvePriceEurFoil(card: CardEntity): String {
+    val direct = card.priceEurFoil.trim()
+    if (direct.isNotBlank() && !direct.equals("N/D", ignoreCase = true) && parsePriceValue(direct) > 0.0) {
+        return direct
+    }
+    return extractDynamicPriceFromCard(card, "priceEurFoil", "eurFoil", "eur_foil", "price_eur_foil") ?: "N/D"
+}
+
+private fun resolvePriceUsd(card: CardEntity): String {
+    val direct = card.priceUsd.trim()
+    if (direct.isNotBlank() && !direct.equals("N/D", ignoreCase = true) && parsePriceValue(direct) > 0.0) {
+        return direct
+    }
+    return extractDynamicPriceFromCard(card, "priceUsd", "usd", "price_usd") ?: "N/D"
+}
+
 private fun bestEstimatedPriceEur(card: CardEntity): Double {
-    val eur = parsePriceValue(card.priceEur)
+    val eur = parsePriceValue(resolvePriceEur(card))
     if (eur > 0.0) return eur
-    val foilEur = parsePriceValue(card.priceEurFoil)
+    val foilEur = parsePriceValue(resolvePriceEurFoil(card))
     if (foilEur > 0.0) return foilEur
-    val usd = parsePriceValue(card.priceUsd)
+    val usd = parsePriceValue(resolvePriceUsd(card))
     return usd
 }
 
@@ -291,9 +432,12 @@ private fun formatEuroEstimate(amount: Double): String {
 
 private fun formatCardPriceSummary(card: CardEntity?): String {
     if (card == null) return "Prezzo: N/D"
-    val eurPart = if (card.priceEur != "N/D") "€${card.priceEur}" else "€ N/D"
-    val eurFoilPart = if (card.priceEurFoil != "N/D") "Foil €${card.priceEurFoil}" else "Foil N/D"
-    val usdPart = if (card.priceUsd != "N/D") "$$${card.priceUsd}" else "$ N/D"
+    val eur = resolvePriceEur(card)
+    val eurFoil = resolvePriceEurFoil(card)
+    val usd = resolvePriceUsd(card)
+    val eurPart = if (eur != "N/D") "€$eur" else "€ N/D"
+    val eurFoilPart = if (eurFoil != "N/D") "Foil €$eurFoil" else "Foil N/D"
+    val usdPart = if (usd != "N/D") "$$usd" else "$ N/D"
     return "$eurPart • $eurFoilPart • $usdPart"
 }
 
@@ -440,10 +584,10 @@ class MainActivity : ComponentActivity() {
                             val cards = reloadCardsFromDb()
                             syncProgress = 1.0f
                             syncStatusMessage = "Aggiornamento completato (${cards.size} carte)"
-                        } catch (_: Exception) {
+                        } catch (e: Exception) {
                             reloadCardsFromDb()
                             syncProgress = 1.0f
-                            syncStatusMessage = "Aggiornamento remoto non riuscito (dati locali attivi)"
+                            syncStatusMessage = formatNetworkErrorMessage(e)
                         }
 
                         delay(300)
@@ -1160,6 +1304,22 @@ private fun DatabaseSyncBanner(
 @Composable
 private fun AppBackgroundLayer(settings: BackgroundSettings) {
     when (settings.mode) {
+        BackgroundMode.ASSET_IMAGE -> {
+            if (settings.assetImagePath.isNotBlank()) {
+                AssetPathImage(
+                    assetPath = settings.assetImagePath,
+                    contentDescription = "Sfondo predefinito",
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.55f))
+            )
+        }
+
         BackgroundMode.CLASSIC_GRADIENT -> {
             Box(
                 modifier = Modifier
@@ -1206,6 +1366,43 @@ private fun AppBackgroundLayer(settings: BackgroundSettings) {
     }
 }
 
+@Composable
+private fun AssetPathImage(
+    assetPath: String,
+    contentDescription: String?,
+    modifier: Modifier = Modifier,
+    contentScale: ContentScale = ContentScale.Crop
+) {
+    val context = LocalContext.current
+    var imageBitmap by remember(assetPath) { mutableStateOf<ImageBitmap?>(null) }
+
+    LaunchedEffect(assetPath) {
+        if (assetPath.isBlank()) {
+            imageBitmap = null
+            return@LaunchedEffect
+        }
+        imageBitmap = withContext(Dispatchers.IO) {
+            try {
+                context.assets.open(assetPath).use { inputStream ->
+                    val bytes = inputStream.readBytes()
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    imageBitmap?.let {
+        Image(
+            bitmap = it,
+            contentDescription = contentDescription,
+            modifier = modifier,
+            contentScale = contentScale
+        )
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DecksAndAnalysisPage(
@@ -1249,7 +1446,7 @@ private fun DecksAndAnalysisPage(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Premi \"Importa Decklist\", incolla la lista e premi \"Analizza\" per aggiungere un deck con Power Level e Bracket.",
+                        text = "Premi \"Importa Decklist\", incolla la lista o un link Moxfield e premi \"Analizza\" per aggiungere un deck con Power Level e Bracket.",
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
@@ -1351,68 +1548,141 @@ private fun DecklistImportAndSaveDialog(
     onSaveDeck: (SavedDeck) -> Unit
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     var deckName by remember { mutableStateOf("") }
+    var moxfieldUrlInput by remember { mutableStateOf("") }
     var decklistInput by remember { mutableStateOf("") }
     var parsedEntries by remember { mutableStateOf<List<ParsedDeckEntry>>(emptyList()) }
     var analyzedPower by remember { mutableIntStateOf(0) }
     var analyzedBracket by remember { mutableIntStateOf(0) }
     var hasAnalyzed by remember { mutableStateOf(false) }
+    var isFetchingMoxfield by remember { mutableStateOf(false) }
+    var moxfieldError by remember { mutableStateOf<String?>(null) }
     var isFetchingCombos by remember { mutableStateOf(false) }
     var detectedCombos by remember { mutableStateOf<List<CardCombo>>(emptyList()) }
 
+    fun runAnalysis(rawText: String) {
+        val entries = parseDecklistText(rawText, allCards)
+        parsedEntries = entries
+        analyzedPower = estimatePowerLevel(entries)
+        analyzedBracket = estimateBracket(analyzedPower)
+        hasAnalyzed = true
+        isFetchingCombos = true
+        detectedCombos = emptyList()
+    }
+
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = MaterialTheme.shapes.medium, modifier = Modifier.padding(12.dp)) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text("Importa & Analizza Decklist", style = MaterialTheme.typography.titleMedium)
-                Spacer(modifier = Modifier.height(8.dp))
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                item {
+                    Text("Importa & Analizza Decklist", style = MaterialTheme.typography.titleMedium)
+                }
 
-                OutlinedTextField(
-                    value = deckName,
-                    onValueChange = { deckName = it },
-                    label = { Text("Nome Deck (opzionale)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                item {
+                    OutlinedTextField(
+                        value = deckName,
+                        onValueChange = { deckName = it },
+                        label = { Text("Nome Deck (opzionale)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                item {
+                    OutlinedTextField(
+                        value = moxfieldUrlInput,
+                        onValueChange = {
+                            moxfieldUrlInput = it
+                            moxfieldError = null
+                        },
+                        label = { Text("Link Moxfield") },
+                        placeholder = { Text("https://moxfield.com/decks/...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Button(
+                        enabled = !isFetchingMoxfield && !isFetchingCombos && moxfieldUrlInput.isNotBlank(),
+                        onClick = {
+                            isFetchingMoxfield = true
+                            moxfieldError = null
+                            coroutineScope.launch {
+                                val result = fetchMoxfieldDecklistText(moxfieldUrlInput)
+                                isFetchingMoxfield = false
+                                result.fold(
+                                    onSuccess = { (fetchedName, fetchedList) ->
+                                        if (deckName.isBlank() && !fetchedName.isNullOrBlank()) {
+                                            deckName = fetchedName
+                                        }
+                                        decklistInput = fetchedList
+                                        runAnalysis(fetchedList)
+                                    },
+                                    onFailure = { err ->
+                                        moxfieldError = formatNetworkErrorMessage(err)
+                                    }
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (isFetchingMoxfield) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Importando da Moxfield...")
+                        } else {
+                            Text("Importa da Link Moxfield")
+                        }
+                    }
 
-                OutlinedTextField(
-                    value = decklistInput,
-                    onValueChange = {
-                        decklistInput = it
-                        hasAnalyzed = false
-                    },
-                    label = { Text("Incolla la decklist") },
-                    placeholder = { Text("1 Sol Ring\n1 Command Tower") },
-                    minLines = 5,
-                    maxLines = 8,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Button(
-                    enabled = !isFetchingCombos,
-                    onClick = {
-                        val entries = parseDecklistText(decklistInput, allCards)
-                        parsedEntries = entries
-                        analyzedPower = estimatePowerLevel(entries)
-                        analyzedBracket = estimateBracket(analyzedPower)
-                        hasAnalyzed = true
-                        isFetchingCombos = true
-                        detectedCombos = emptyList()
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    if (isFetchingCombos) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.height(18.dp),
-                            color = MaterialTheme.colorScheme.onPrimary
+                    moxfieldError?.let { errMsg ->
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = errMsg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFD32F2F)
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Analizzando e cercando combo...")
-                    } else {
-                        Text("Analizza")
+                    }
+                }
+
+                item {
+                    OutlinedTextField(
+                        value = decklistInput,
+                        onValueChange = {
+                            decklistInput = it
+                            hasAnalyzed = false
+                        },
+                        label = { Text("Oppure incolla la decklist") },
+                        placeholder = { Text("1 Sol Ring\n1 Command Tower") },
+                        minLines = 4,
+                        maxLines = 8,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                item {
+                    Button(
+                        enabled = !isFetchingCombos && !isFetchingMoxfield,
+                        onClick = { runAnalysis(decklistInput) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (isFetchingCombos) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Analizzando e cercando combo...")
+                        } else {
+                            Text("Analizza")
+                        }
                     }
                 }
 
@@ -1422,100 +1692,95 @@ private fun DecklistImportAndSaveDialog(
                     val illegalCount = parsedEntries.count { it.status == EntryStatus.ILLEGAL_COMMANDER }
                     val errorCount = parsedEntries.count { it.status == EntryStatus.ERROR_CARD }
 
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = "Power Level: $analyzedPower/10  •  Bracket: $analyzedBracket",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "Carte: $totalCards | Valide: $validCount | Non adatte: $illegalCount | Errate: $errorCount",
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    item {
+                        Text(
+                            text = "Power Level: $analyzedPower/10  •  Bracket: $analyzedBracket",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Carte: $totalCards | Valide: $validCount | Non adatte: $illegalCount | Errate: $errorCount",
+                            style = MaterialTheme.typography.bodySmall
+                        )
 
-                    LaunchedEffect(parsedEntries) {
-                        isFetchingCombos = true
-                        val cardNames = parsedEntries.map { it.cardName.trim() }.toSet()
-                        detectedCombos = ComboCatalog.findTwoCardCombos(context, cardNames)
-                        isFetchingCombos = false
-                    }
-
-                    if (isFetchingCombos) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(modifier = Modifier.height(16.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                "Ricerca combo infinite nel catalogo locale...",
-                                style = MaterialTheme.typography.bodySmall
-                            )
+                        LaunchedEffect(parsedEntries) {
+                            isFetchingCombos = true
+                            val cardNames = parsedEntries.map { it.cardName.trim() }.toSet()
+                            detectedCombos = ComboCatalog.findTwoCardCombos(context, cardNames)
+                            isFetchingCombos = false
                         }
-                    } else if (detectedCombos.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Card(
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.primaryContainer
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
+
+                        if (isFetchingCombos) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "Combo infinite a 2 carte rilevate (${detectedCombos.size}):",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    "Ricerca combo infinite nel catalogo locale...",
+                                    style = MaterialTheme.typography.bodySmall
                                 )
-                                Spacer(modifier = Modifier.height(4.dp))
-                                detectedCombos.forEach { combo ->
+                            }
+                        } else if (detectedCombos.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Card(
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
                                     Text(
-                                        text = "• ${combo.name}: ${combo.card1} + ${combo.card2}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.SemiBold,
+                                        text = "Combo infinite a 2 carte rilevate (${detectedCombos.size}):",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer
                                     )
-                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    detectedCombos.forEach { combo ->
+                                        Text(
+                                            text = "• ${combo.name}: ${combo.card1} + ${combo.card2}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                    }
                                 }
                             }
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    LazyColumn(
-                        modifier = Modifier.height(110.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(parsedEntries) { entry ->
-                            DeckEntryRow(entry = entry)
-                        }
+                    items(parsedEntries) { entry ->
+                        DeckEntryRow(entry = entry)
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    TextButton(onClick = onDismiss) { Text("Annulla") }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Button(
-                        enabled = hasAnalyzed && parsedEntries.isNotEmpty() && !isFetchingCombos,
-                        onClick = {
-                            val finalTitle = deckName.trim().ifEmpty {
-                                parsedEntries.firstOrNull()?.cardName?.let { "Deck $it" } ?: "Nuovo Deck"
-                            }
-                            onSaveDeck(
-                                SavedDeck(
-                                    id = UUID.randomUUID().toString(),
-                                    name = finalTitle,
-                                    powerLevel = analyzedPower,
-                                    bracket = analyzedBracket,
-                                    entries = parsedEntries
-                                )
-                            )
-                        }
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
                     ) {
-                        Text("Salva Deck")
+                        TextButton(onClick = onDismiss) { Text("Annulla") }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            enabled = hasAnalyzed && parsedEntries.isNotEmpty() && !isFetchingCombos && !isFetchingMoxfield,
+                            onClick = {
+                                val finalTitle = deckName.trim().ifEmpty {
+                                    parsedEntries.firstOrNull()?.cardName?.let { "Deck $it" } ?: "Nuovo Deck"
+                                }
+                                onSaveDeck(
+                                    SavedDeck(
+                                        id = UUID.randomUUID().toString(),
+                                        name = finalTitle,
+                                        powerLevel = analyzedPower,
+                                        bracket = analyzedBracket,
+                                        entries = parsedEntries
+                                    )
+                                )
+                            }
+                        ) {
+                            Text("Salva Deck")
+                        }
                     }
                 }
             }
@@ -1845,6 +2110,10 @@ private fun DeckDetailDialog(
                 ) {
                     items(deck.entries) { entry ->
                         val card = entry.matchedCard
+                        val eur = card?.let { resolvePriceEur(it) } ?: "N/D"
+                        val eurFoil = card?.let { resolvePriceEurFoil(it) } ?: "N/D"
+                        val usd = card?.let { resolvePriceUsd(it) } ?: "N/D"
+
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1884,17 +2153,17 @@ private fun DeckDetailDialog(
 
                                     Column(horizontalAlignment = Alignment.End) {
                                         Text(
-                                            text = "Base: ${if (card != null && card.priceEur != "N/D") "€${card.priceEur}" else "N/D"}",
+                                            text = "Base: ${if (eur != "N/D") "€$eur" else "N/D"}",
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.SemiBold
                                         )
                                         Text(
-                                            text = "Foil: ${if (card != null && card.priceEurFoil != "N/D") "€${card.priceEurFoil}" else "N/D"}",
+                                            text = "Foil: ${if (eurFoil != "N/D") "€$eurFoil" else "N/D"}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.secondary
                                         )
                                         Text(
-                                            text = "USD: ${if (card != null && card.priceUsd != "N/D") "$${card.priceUsd}" else "N/D"}",
+                                            text = "USD: ${if (usd != "N/D") "$$usd" else "N/D"}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -2532,9 +2801,18 @@ private fun SettingsPage(
                     Spacer(modifier = Modifier.height(8.dp))
 
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
                     ) {
+                        FilterChip(
+                            selected = backgroundSettings.mode == BackgroundMode.ASSET_IMAGE,
+                            onClick = {
+                                onUpdateBackground(backgroundSettings.copy(mode = BackgroundMode.ASSET_IMAGE))
+                            },
+                            label = { Text("Predefinito") }
+                        )
                         FilterChip(
                             selected = backgroundSettings.mode == BackgroundMode.CLASSIC_GRADIENT,
                             onClick = {
