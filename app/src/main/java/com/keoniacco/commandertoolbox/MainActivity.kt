@@ -13,6 +13,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -32,12 +34,15 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -92,24 +97,55 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.FileNotFoundException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import java.util.UUID
+import kotlin.random.Random
 
 private const val SCRYFALL_BULK_URL =
     "https://data.scryfall.io/oracle-cards/oracle-cards-default.json"
 private const val LOCAL_ASSETS_FOLDER = "cards_db"
+private const val TOTAL_ASSET_CHUNKS = 33
 private const val DEFAULT_SCRYFALL_BG_URL =
     "https://cards.scryfall.io/border_crop/front/c/f/cf3a5253-1463-47e3-8a0a-da3d6b677a28.jpg?1562639752"
 private const val INITIAL_COMMANDER_SCORE = 40
+private const val MAX_COMMANDER_DAMAGE = 21
 private const val MIN_PLAYERS = 2
 private const val MAX_PLAYERS = 10
+
+private fun buildExplicitAssetChunkPaths(
+    folderName: String = LOCAL_ASSETS_FOLDER,
+    count: Int = TOTAL_ASSET_CHUNKS
+): List<String> {
+    return (1..count).map { index ->
+        val padded = index.toString().padStart(3, '0')
+        "$folderName/cards_$padded.json"
+    }
+}
 
 enum class AppPage(val title: String, val navIndexLabel: String) {
     DECKS("Deck & Analisi", "1"),
     TABLE("Tavolo", "2"),
-    SETTINGS("Impostazioni", "3")
+    SEARCH("Ricerca", "3"),
+    COLLECTION("Collezione", "4"),
+    SETTINGS("Impostazioni", "5")
 }
+
+enum class CollectionType {
+    SET,
+    CUSTOM
+}
+
+data class UserCollection(
+    val id: String,
+    val title: String,
+    val type: CollectionType,
+    val setCode: String? = null,
+    val ownedCardIds: Set<String> = emptySet(),
+    val targetCardIds: Set<String> = emptySet()
+)
 
 enum class BackgroundMode {
     CLASSIC_GRADIENT,
@@ -136,11 +172,18 @@ data class CommanderPlayerState(
     val id: Int,
     val name: String,
     val life: Int = INITIAL_COMMANDER_SCORE,
+    val poisonCounters: Int = 0,
     val commanderCard: CardEntity? = null,
     val partnerCard: CardEntity? = null,
     val companionCard: CardEntity? = null,
-    val commanderDamageFrom: Map<Int, Int> = emptyMap()
+    val commanderDamageFrom: Map<Int, Int> = emptyMap(),
+    val partnerDamageFrom: Map<Int, Int> = emptyMap()
 )
+
+enum class CommanderSlot {
+    MAIN,
+    PARTNER
+}
 
 enum class CommanderSlotType {
     COMMANDER,
@@ -174,22 +217,76 @@ private fun updatePlayerLife(
     }
 }
 
-private fun updatePlayerCommanderDamage(
+private fun updatePlayerPoison(
     players: List<CommanderPlayerState>,
-    targetPlayerId: Int,
-    sourcePlayerId: Int,
+    playerId: Int,
     delta: Int
 ): List<CommanderPlayerState> {
     return players.map { player ->
-        if (player.id == targetPlayerId) {
-            val currentScore = player.commanderDamageFrom[sourcePlayerId] ?: INITIAL_COMMANDER_SCORE
-            player.copy(
-                commanderDamageFrom = player.commanderDamageFrom + (sourcePlayerId to (currentScore + delta))
-            )
+        if (player.id == playerId) {
+            player.copy(poisonCounters = (player.poisonCounters + delta).coerceAtLeast(0))
         } else {
             player
         }
     }
+}
+
+private fun setPlayerCommanderDamage(
+    players: List<CommanderPlayerState>,
+    targetPlayerId: Int,
+    sourcePlayerId: Int,
+    newDamage: Int,
+    slot: CommanderSlot = CommanderSlot.MAIN
+): List<CommanderPlayerState> {
+    val clampedDamage = newDamage.coerceIn(0, MAX_COMMANDER_DAMAGE)
+    return players.map { player ->
+        if (player.id == targetPlayerId) {
+            val previousMap = when (slot) {
+                CommanderSlot.MAIN -> player.commanderDamageFrom
+                CommanderSlot.PARTNER -> player.partnerDamageFrom
+            }
+            val previousDamage = previousMap[sourcePlayerId] ?: 0
+            val delta = clampedDamage - previousDamage
+
+            val updatedPlayer = when (slot) {
+                CommanderSlot.MAIN -> player.copy(
+                    life = (player.life - delta),
+                    commanderDamageFrom = player.commanderDamageFrom + (sourcePlayerId to clampedDamage)
+                )
+
+                CommanderSlot.PARTNER -> player.copy(
+                    life = (player.life - delta),
+                    partnerDamageFrom = player.partnerDamageFrom + (sourcePlayerId to clampedDamage)
+                )
+            }
+            updatedPlayer
+        } else {
+            player
+        }
+    }
+}
+
+private fun parsePriceValue(raw: String?): Double {
+    if (raw.isNullOrBlank() || raw.equals("N/D", ignoreCase = true)) return 0.0
+    val cleaned = raw
+        .replace("€", "")
+        .replace("$", "")
+        .replace(",", ".")
+        .trim()
+    return cleaned.toDoubleOrNull() ?: 0.0
+}
+
+private fun bestEstimatedPriceEur(card: CardEntity): Double {
+    val eur = parsePriceValue(card.priceEur)
+    if (eur > 0.0) return eur
+    val foilEur = parsePriceValue(card.priceEurFoil)
+    if (foilEur > 0.0) return foilEur
+    val usd = parsePriceValue(card.priceUsd)
+    return usd
+}
+
+private fun formatEuroEstimate(amount: Double): String {
+    return String.format(Locale.ITALY, "€%.2f", amount)
 }
 
 private fun formatCardPriceSummary(card: CardEntity?): String {
@@ -198,6 +295,24 @@ private fun formatCardPriceSummary(card: CardEntity?): String {
     val eurFoilPart = if (card.priceEurFoil != "N/D") "Foil €${card.priceEurFoil}" else "Foil N/D"
     val usdPart = if (card.priceUsd != "N/D") "$$${card.priceUsd}" else "$ N/D"
     return "$eurPart • $eurFoilPart • $usdPart"
+}
+
+private fun extractCardSetCode(card: CardEntity): String {
+    return try {
+        val prop = card.javaClass.declaredFields.firstOrNull { field ->
+            field.name.equals("setCode", ignoreCase = true) ||
+                field.name.equals("set", ignoreCase = true) ||
+                field.name.equals("setName", ignoreCase = true)
+        }
+        if (prop != null) {
+            prop.isAccessible = true
+            (prop.get(card) as? String)?.trim().orEmpty()
+        } else {
+            ""
+        }
+    } catch (_: Exception) {
+        ""
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -227,6 +342,33 @@ class MainActivity : ComponentActivity() {
                     return loaded
                 }
 
+                suspend fun importExplicitAssetChunks(
+                    onChunkProgress: (Float, String) -> Unit
+                ): Int {
+                    val chunkPaths = buildExplicitAssetChunkPaths(
+                        folderName = LOCAL_ASSETS_FOLDER,
+                        count = TOTAL_ASSET_CHUNKS
+                    )
+                    var importedFiles = 0
+
+                    return withContext(Dispatchers.IO) {
+                        chunkPaths.forEachIndexed { idx, assetPath ->
+                            val step = idx + 1
+                            val ratio = step.toFloat() / chunkPaths.size.toFloat()
+                            onChunkProgress(ratio, "Caricamento $assetPath ($step/${chunkPaths.size})...")
+                            try {
+                                assets.open(assetPath).use { stream ->
+                                    importer.importStream(stream)
+                                }
+                                importedFiles++
+                            } catch (_: FileNotFoundException) {
+                                // File assente: prosegue con i chunk successivi
+                            }
+                        }
+                        importedFiles
+                    }
+                }
+
                 fun initializeLocalData(forceReimportAssets: Boolean = false) {
                     syncJob?.cancel()
                     syncJob = coroutineScope.launch {
@@ -243,12 +385,18 @@ class MainActivity : ComponentActivity() {
 
                             if (forceReimportAssets || existingCount == 0) {
                                 syncStatusMessage = "Importazione pacchetti carte locali..."
-                                importer.importAllChunksFromAssets(
-                                    context = this@MainActivity,
-                                    folderName = LOCAL_ASSETS_FOLDER
-                                ) { progress, message ->
+                                val importedChunks = importExplicitAssetChunks { progress, message ->
                                     syncProgress = (progress * 0.85f).coerceIn(0.05f, 0.85f)
                                     syncStatusMessage = message
+                                }
+                                if (importedChunks == 0) {
+                                    importer.importAllChunksFromAssets(
+                                        context = this@MainActivity,
+                                        folderName = LOCAL_ASSETS_FOLDER
+                                    ) { progress, message ->
+                                        syncProgress = (progress * 0.85f).coerceIn(0.05f, 0.85f)
+                                        syncStatusMessage = message
+                                    }
                                 }
                             } else {
                                 syncProgress = 0.65f
@@ -340,6 +488,7 @@ fun CommanderToolboxApp(
     var savedDecks by remember { mutableStateOf<List<SavedDeck>>(emptyList()) }
     var selectedDeckId by remember { mutableStateOf<String?>(null) }
     var backgroundSettings by remember { mutableStateOf(BackgroundSettings()) }
+    var collections by remember { mutableStateOf<List<UserCollection>>(emptyList()) }
 
     val selectedDeck = remember(savedDecks, selectedDeckId) {
         savedDecks.firstOrNull { it.id == selectedDeckId }
@@ -353,7 +502,13 @@ fun CommanderToolboxApp(
                     NavigationBarItem(
                         selected = currentPage == page,
                         onClick = { currentPage = page },
-                        label = { Text(page.title) },
+                        label = {
+                            Text(
+                                text = page.title,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         icon = { Text(page.navIndexLabel) }
                     )
                 }
@@ -392,6 +547,14 @@ fun CommanderToolboxApp(
 
                         AppPage.TABLE -> TableCombatPage(allCards = allCards)
 
+                        AppPage.SEARCH -> SingleCardSearchPage(allCards = allCards)
+
+                        AppPage.COLLECTION -> CollectionPage(
+                            allCards = allCards,
+                            collections = collections,
+                            onUpdateCollections = { collections = it }
+                        )
+
                         AppPage.SETTINGS -> SettingsPage(
                             backgroundSettings = backgroundSettings,
                             cardsCount = allCards.size,
@@ -414,6 +577,555 @@ fun CommanderToolboxApp(
                 )
             }
         }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun CollectionPage(
+    allCards: List<CardEntity>,
+    collections: List<UserCollection>,
+    onUpdateCollections: (List<UserCollection>) -> Unit
+) {
+    var showCreateDialog by remember { mutableStateOf(false) }
+    var activeCollectionId by remember { mutableStateOf<String?>(null) }
+
+    val activeCollection = remember(collections, activeCollectionId) {
+        collections.firstOrNull { it.id == activeCollectionId }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Collezione",
+                style = MaterialTheme.typography.headlineSmall,
+                color = Color.White,
+                fontWeight = FontWeight.Bold
+            )
+            Button(onClick = { showCreateDialog = true }) {
+                Text("Nuova Raccolta")
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (collections.isEmpty()) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "Nessuna raccolta creata",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Crea una raccolta per set o una raccolta libera con titolo personalizzato per tracciare carte possedute, mancanti e valore stimato.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(collections, key = { it.id }) { col ->
+                    val poolCards = remember(allCards, col) {
+                        filterCardsForCollection(allCards, col)
+                    }
+                    val totalPoolCount = poolCards.size
+                    val ownedCount = poolCards.count { it.id in col.ownedCardIds }
+                    val missingCount = (totalPoolCount - ownedCount).coerceAtLeast(0)
+                    val ownedValue = poolCards
+                        .filter { it.id in col.ownedCardIds }
+                        .sumOf { bestEstimatedPriceEur(it) }
+                    val missingValue = poolCards
+                        .filter { it.id !in col.ownedCardIds }
+                        .sumOf { bestEstimatedPriceEur(it) }
+
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .combinedClickable(
+                                onClick = { activeCollectionId = col.id },
+                                onLongClick = {
+                                    onUpdateCollections(collections.filterNot { it.id == col.id })
+                                    if (activeCollectionId == col.id) activeCollectionId = null
+                                }
+                            )
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = col.title,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (col.type == CollectionType.SET) {
+                                            "Raccolta Set (${col.setCode ?: "Tutti"})"
+                                        } else {
+                                            "Raccolta Libera"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        onUpdateCollections(collections.filterNot { it.id == col.id })
+                                        if (activeCollectionId == col.id) activeCollectionId = null
+                                    }
+                                ) {
+                                    Text("Elimina")
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Possedute: $ownedCount/$totalPoolCount  •  Mancanti: $missingCount",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Valore stimato possedute: ~${formatEuroEstimate(ownedValue)}  •  Mancanti: ~${formatEuroEstimate(missingValue)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCreateDialog) {
+        CreateCollectionDialog(
+            allCards = allCards,
+            onDismiss = { showCreateDialog = false },
+            onCreate = { created ->
+                onUpdateCollections(listOf(created) + collections)
+                showCreateDialog = false
+                activeCollectionId = created.id
+            }
+        )
+    }
+
+    activeCollection?.let { current ->
+        CollectionTrackerDialog(
+            collection = current,
+            allCards = allCards,
+            onDismiss = { activeCollectionId = null },
+            onSaveCollection = { updated ->
+                onUpdateCollections(
+                    collections.map { if (it.id == updated.id) updated else it }
+                )
+            }
+        )
+    }
+}
+
+private fun filterCardsForCollection(
+    allCards: List<CardEntity>,
+    collection: UserCollection
+): List<CardEntity> {
+    if (collection.type == CollectionType.SET && !collection.setCode.isNullOrBlank()) {
+        val code = collection.setCode.trim()
+        val matchedBySet = allCards.filter { extractCardSetCode(it).equals(code, ignoreCase = true) }
+        if (matchedBySet.isNotEmpty()) return matchedBySet
+    }
+    if (collection.targetCardIds.isNotEmpty()) {
+        return allCards.filter { it.id in collection.targetCardIds || it.id in collection.ownedCardIds }
+    }
+    return allCards
+}
+
+@Composable
+private fun CreateCollectionDialog(
+    allCards: List<CardEntity>,
+    onDismiss: () -> Unit,
+    onCreate: (UserCollection) -> Unit
+) {
+    var title by remember { mutableStateOf("") }
+    var selectedType by remember { mutableStateOf(CollectionType.CUSTOM) }
+    var setCodeInput by remember { mutableStateOf("") }
+    var cardSearch by remember { mutableStateOf("") }
+    var selectedCardIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    val availableSetCodes = remember(allCards) {
+        allCards.mapNotNull { card ->
+            val sc = extractCardSetCode(card)
+            if (sc.isNotBlank()) sc else null
+        }.distinct().sorted()
+    }
+
+    val searchMatches = remember(allCards, cardSearch) {
+        if (cardSearch.trim().length < 2) emptyList()
+        else allCards.filter { it.name.contains(cardSearch.trim(), ignoreCase = true) }.take(25)
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    text = "Nuova Raccolta",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Titolo raccolta") },
+                    placeholder = { Text("Es. Fetchlands, Phyrexia, Carte Preferite") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = selectedType == CollectionType.CUSTOM,
+                        onClick = { selectedType = CollectionType.CUSTOM },
+                        label = { Text("Raccolta Libera") }
+                    )
+                    FilterChip(
+                        selected = selectedType == CollectionType.SET,
+                        onClick = { selectedType = CollectionType.SET },
+                        label = { Text("Per Set") }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                if (selectedType == CollectionType.SET) {
+                    OutlinedTextField(
+                        value = setCodeInput,
+                        onValueChange = { setCodeInput = it },
+                        label = { Text("Codice o nome Set") },
+                        placeholder = { Text("Es. MH3, CMM, ONE") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (availableSetCodes.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Set rilevati nel DB: ${availableSetCodes.take(8).joinToString(", ")}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = cardSearch,
+                        onValueChange = { cardSearch = it },
+                        label = { Text("Aggiungi carte alla lista") },
+                        placeholder = { Text("Cerca almeno 2 lettere...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Carte selezionate nella lista: ${selectedCardIds.size}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    if (searchMatches.isNotEmpty()) {
+                        LazyColumn(
+                            modifier = Modifier
+                                .height(150.dp)
+                                .padding(top = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            items(searchMatches, key = { it.id }) { card ->
+                                val isChecked = card.id in selectedCardIds
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            selectedCardIds = if (isChecked) {
+                                                selectedCardIds - card.id
+                                            } else {
+                                                selectedCardIds + card.id
+                                            }
+                                        }
+                                        .padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Checkbox(
+                                        checked = isChecked,
+                                        onCheckedChange = { checked ->
+                                            selectedCardIds = if (checked) {
+                                                selectedCardIds + card.id
+                                            } else {
+                                                selectedCardIds - card.id
+                                            }
+                                        }
+                                    )
+                                    Text(
+                                        text = card.name,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onDismiss) { Text("Annulla") }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            val cleanSet = setCodeInput.trim()
+                            val finalTitle = title.trim().ifEmpty {
+                                if (selectedType == CollectionType.SET && cleanSet.isNotEmpty()) {
+                                    "Set $cleanSet"
+                                } else {
+                                    "Raccolta Libera"
+                                }
+                            }
+                            onCreate(
+                                UserCollection(
+                                    id = UUID.randomUUID().toString(),
+                                    title = finalTitle,
+                                    type = selectedType,
+                                    setCode = if (selectedType == CollectionType.SET) cleanSet else null,
+                                    ownedCardIds = emptySet(),
+                                    targetCardIds = if (selectedType == CollectionType.CUSTOM) selectedCardIds else emptySet()
+                                )
+                            )
+                        }
+                    ) {
+                        Text("Crea")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CollectionTrackerDialog(
+    collection: UserCollection,
+    allCards: List<CardEntity>,
+    onDismiss: () -> Unit,
+    onSaveCollection: (UserCollection) -> Unit
+) {
+    var ownedIds by remember(collection) { mutableStateOf(collection.ownedCardIds) }
+    var targetIds by remember(collection) { mutableStateOf(collection.targetCardIds) }
+    var filterTab by remember { mutableStateOf("TUTTE") }
+    var query by remember { mutableStateOf("") }
+    var inspectedCard by remember { mutableStateOf<CardEntity?>(null) }
+
+    val baseCards = remember(allCards, collection, targetIds) {
+        val tempCol = collection.copy(targetCardIds = targetIds)
+        filterCardsForCollection(allCards, tempCol)
+    }
+
+    val displayedCards = remember(baseCards, ownedIds, filterTab, query) {
+        baseCards.filter { card ->
+            val matchesQuery = query.isBlank() || card.name.contains(query.trim(), ignoreCase = true)
+            val isOwned = card.id in ownedIds
+            val matchesFilter = when (filterTab) {
+                "POSSEDUTE" -> isOwned
+                "MANCANTI" -> !isOwned
+                else -> true
+            }
+            matchesQuery && matchesFilter
+        }.take(80)
+    }
+
+    val ownedTotalPrice = remember(baseCards, ownedIds) {
+        baseCards.filter { it.id in ownedIds }.sumOf { bestEstimatedPriceEur(it) }
+    }
+    val missingTotalPrice = remember(baseCards, ownedIds) {
+        baseCards.filter { it.id !in ownedIds }.sumOf { bestEstimatedPriceEur(it) }
+    }
+    val totalPoolPrice = remember(baseCards) {
+        baseCards.sumOf { bestEstimatedPriceEur(it) }
+    }
+
+    val ownedCount = baseCards.count { it.id in ownedIds }
+    val missingCount = (baseCards.size - ownedCount).coerceAtLeast(0)
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(8.dp)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    text = collection.title,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Possedute: $ownedCount  •  Mancanti: $missingCount  •  Totale: ${baseCards.size}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Prezzo stimato possedute: ~${formatEuroEstimate(ownedTotalPrice)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Prezzo stimato mancanti: ~${formatEuroEstimate(missingTotalPrice)}  (Lista completa: ~${formatEuroEstimate(totalPoolPrice)})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = filterTab == "TUTTE",
+                        onClick = { filterTab = "TUTTE" },
+                        label = { Text("Tutte") }
+                    )
+                    FilterChip(
+                        selected = filterTab == "POSSEDUTE",
+                        onClick = { filterTab = "POSSEDUTE" },
+                        label = { Text("Possedute ($ownedCount)") }
+                    )
+                    FilterChip(
+                        selected = filterTab == "MANCANTI",
+                        onClick = { filterTab = "MANCANTI" },
+                        label = { Text("Mancanti ($missingCount)") }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text("Filtra per nome") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                LazyColumn(
+                    modifier = Modifier.height(260.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    items(displayedCards, key = { it.id }) { card ->
+                        val isOwned = card.id in ownedIds
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isOwned) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                }
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = isOwned,
+                                    onCheckedChange = { checked ->
+                                        ownedIds = if (checked) ownedIds + card.id else ownedIds - card.id
+                                        if (checked && collection.type == CollectionType.CUSTOM) {
+                                            targetIds = targetIds + card.id
+                                        }
+                                    }
+                                )
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable { inspectedCard = card }
+                                ) {
+                                    Text(
+                                        text = card.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (isOwned) "Posseduta • ~${formatEuroEstimate(bestEstimatedPriceEur(card))}" else "Mancante • ~${formatEuroEstimate(bestEstimatedPriceEur(card))}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isOwned) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onDismiss) { Text("Chiudi") }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            onSaveCollection(
+                                collection.copy(
+                                    ownedCardIds = ownedIds,
+                                    targetCardIds = targetIds
+                                )
+                            )
+                            onDismiss()
+                        }
+                    ) {
+                        Text("Salva")
+                    }
+                }
+            }
+        }
+    }
+
+    inspectedCard?.let { card ->
+        CardEntityArtworkDialog(
+            card = card,
+            onDismiss = { inspectedCard = null }
+        )
     }
 }
 
@@ -812,12 +1524,11 @@ private fun DecklistImportAndSaveDialog(
 }
 
 @Composable
-private fun CardArtworkDialog(
-    entry: ParsedDeckEntry,
+private fun CardEntityArtworkDialog(
+    card: CardEntity,
     onDismiss: () -> Unit
 ) {
-    val card = entry.matchedCard
-    val imageUrl = card?.imageUrl.orEmpty()
+    val imageUrl = card.imageUrl
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -832,14 +1543,14 @@ private fun CardArtworkDialog(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = card?.name ?: entry.cardName,
+                    text = card.name,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
-                if (!card?.typeLine.isNullOrBlank()) {
+                if (card.typeLine.isNotBlank()) {
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = card!!.typeLine,
+                        text = card.typeLine,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -850,10 +1561,10 @@ private fun CardArtworkDialog(
                 if (imageUrl.isNotBlank()) {
                     NativeAsyncImage(
                         imageUrl = imageUrl,
-                        contentDescription = card?.name ?: entry.cardName,
+                        contentDescription = card.name,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 240.dp, max = 420.dp)
+                            .heightIn(min = 280.dp, max = 460.dp)
                             .clip(RoundedCornerShape(12.dp)),
                         contentScale = ContentScale.Fit
                     )
@@ -894,6 +1605,159 @@ private fun CardArtworkDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CardArtworkDialog(
+    entry: ParsedDeckEntry,
+    onDismiss: () -> Unit
+) {
+    val card = entry.matchedCard
+    if (card != null) {
+        CardEntityArtworkDialog(card = card, onDismiss = onDismiss)
+    } else {
+        Dialog(onDismissRequest = onDismiss) {
+            Surface(
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = entry.cardName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text("Carta non trovata nel database.")
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Button(
+                        onClick = onDismiss,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Chiudi")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SingleCardSearchPage(allCards: List<CardEntity>) {
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedCard by remember { mutableStateOf<CardEntity?>(null) }
+
+    val filteredCards = remember(allCards, searchQuery) {
+        if (searchQuery.trim().length < 2) {
+            emptyList()
+        } else {
+            allCards.filter {
+                it.name.contains(searchQuery.trim(), ignoreCase = true)
+            }.take(30)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp)
+    ) {
+        Text(
+            text = "Ricerca Carte",
+            style = MaterialTheme.typography.headlineSmall,
+            color = Color.White,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            label = { Text("Nome della carta") },
+            placeholder = { Text("Digita almeno 2 caratteri...") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (searchQuery.trim().length < 2) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Inserisci almeno 2 caratteri per cercare...",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else if (filteredCards.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Nessuna carta trovata",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(filteredCards, key = { it.id }) { card ->
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { selectedCard = card }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = card.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = card.typeLine,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Text(
+                                text = "Dettagli & Prezzi →",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    selectedCard?.let { card ->
+        CardEntityArtworkDialog(
+            card = card,
+            onDismiss = { selectedCard = null }
+        )
     }
 }
 
@@ -1061,6 +1925,151 @@ private fun DeckDetailDialog(
     }
 }
 
+@Composable
+private fun CommanderDamageDialog(
+    targetPlayer: CommanderPlayerState,
+    opponents: List<CommanderPlayerState>,
+    onDismiss: () -> Unit,
+    onSetDamage: (sourcePlayerId: Int, newDamage: Int, slot: CommanderSlot) -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    text = "Danni Comandante • ${targetPlayer.name}",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Limite letale: $MAX_COMMANDER_DAMAGE",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 380.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(opponents, key = { it.id }) { sourcePlayer ->
+                        val currentMain = (targetPlayer.commanderDamageFrom[sourcePlayer.id] ?: 0)
+                            .coerceIn(0, MAX_COMMANDER_DAMAGE)
+                        val mainTitle = sourcePlayer.commanderCard?.name ?: sourcePlayer.name
+
+                        DamageRow(
+                            title = if (sourcePlayer.partnerCard != null) "Main: $mainTitle" else mainTitle,
+                            subtitle = "Da ${sourcePlayer.name}",
+                            currentDamage = currentMain,
+                            onDecrement = {
+                                onSetDamage(sourcePlayer.id, currentMain - 1, CommanderSlot.MAIN)
+                            },
+                            onIncrement = {
+                                onSetDamage(sourcePlayer.id, currentMain + 1, CommanderSlot.MAIN)
+                            }
+                        )
+
+                        sourcePlayer.partnerCard?.let { partnerCard ->
+                            val currentPartner = (targetPlayer.partnerDamageFrom[sourcePlayer.id] ?: 0)
+                                .coerceIn(0, MAX_COMMANDER_DAMAGE)
+
+                            DamageRow(
+                                title = "Partner: ${partnerCard.name}",
+                                subtitle = "Da ${sourcePlayer.name}",
+                                currentDamage = currentPartner,
+                                onDecrement = {
+                                    onSetDamage(sourcePlayer.id, currentPartner - 1, CommanderSlot.PARTNER)
+                                },
+                                onIncrement = {
+                                    onSetDamage(sourcePlayer.id, currentPartner + 1, CommanderSlot.PARTNER)
+                                }
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    Button(onClick = onDismiss) { Text("Fatto") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DamageRow(
+    title: String,
+    subtitle: String,
+    currentDamage: Int,
+    onDecrement: () -> Unit,
+    onIncrement: () -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    enabled = currentDamage > 0,
+                    onClick = onDecrement
+                ) {
+                    Text("-", style = MaterialTheme.typography.titleLarge)
+                }
+                Text(
+                    text = "$currentDamage/$MAX_COMMANDER_DAMAGE",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 6.dp)
+                )
+                IconButton(
+                    enabled = currentDamage < MAX_COMMANDER_DAMAGE,
+                    onClick = onIncrement
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "Aumenta danno comandante"
+                    )
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TableCombatPage(allCards: List<CardEntity>) {
@@ -1072,19 +2081,22 @@ private fun TableCombatPage(allCards: List<CardEntity>) {
         )
     }
     var editingPlayerId by remember { mutableStateOf<Int?>(null) }
-    var activeCommanderSourceId by remember { mutableStateOf<Int?>(null) }
+    var damageTargetPlayerId by remember { mutableStateOf<Int?>(null) }
     var showTableSettingsDialog by remember { mutableStateOf(false) }
+
+    var lastRollResult by remember { mutableStateOf<String?>(null) }
+    var showRollDialog by remember { mutableStateOf(false) }
 
     val visiblePlayers = remember(players, numPlayers) {
         players.take(numPlayers)
     }
 
-    val activeCommanderSource = remember(players, activeCommanderSourceId) {
-        players.firstOrNull { it.id == activeCommanderSourceId }
-    }
-
     val editingPlayer = remember(players, editingPlayerId) {
         players.firstOrNull { it.id == editingPlayerId }
+    }
+
+    val damageTargetPlayer = remember(visiblePlayers, damageTargetPlayerId) {
+        visiblePlayers.firstOrNull { it.id == damageTargetPlayerId }
     }
 
     Column(
@@ -1100,9 +2112,14 @@ private fun TableCombatPage(allCards: List<CardEntity>) {
         ) {
             Button(
                 onClick = {
-                    activeCommanderSourceId = null
+                    damageTargetPlayerId = null
                     players = players.map {
-                        it.copy(life = INITIAL_COMMANDER_SCORE, commanderDamageFrom = emptyMap())
+                        it.copy(
+                            life = INITIAL_COMMANDER_SCORE,
+                            poisonCounters = 0,
+                            commanderDamageFrom = emptyMap(),
+                            partnerDamageFrom = emptyMap()
+                        )
                     }
                 },
                 modifier = Modifier.weight(1f)
@@ -1118,44 +2135,97 @@ private fun TableCombatPage(allCards: List<CardEntity>) {
             }
         }
 
-        if (activeCommanderSource != null) {
-            Spacer(modifier = Modifier.height(8.dp))
-            Card(modifier = Modifier.fillMaxWidth()) {
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Card(
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(10.dp)) {
+                Text(
+                    text = "Lanci Rapidi",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(bottom = 6.dp)
+                )
+
+                val scrollState = rememberScrollState()
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                        .horizontalScroll(scrollState),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = "Comandante attivo: ${activeCommanderSource.commanderCard?.name ?: activeCommanderSource.name}",
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = { activeCommanderSourceId = null }) {
-                        Text("Fine")
+                    val diceSides = listOf(4, 6, 8, 10, 12, 20)
+                    diceSides.forEach { sides ->
+                        Button(
+                            onClick = {
+                                val result = Random.nextInt(1, sides + 1)
+                                lastRollResult = "D$sides: Risultato $result"
+                                showRollDialog = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) {
+                            Text("D$sides")
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            val heads = Random.nextBoolean()
+                            lastRollResult = "Moneta: ${if (heads) "TESTA" else "CROCE"}"
+                            showRollDialog = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text("Moneta")
                     }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
         PlayersCollectionLayout(
             players = visiblePlayers,
             layoutMode = tableLayout,
-            activeCommanderSource = activeCommanderSource,
             modifier = Modifier.weight(1f),
-            onSelectActiveCommander = { sourceId ->
-                activeCommanderSourceId = if (activeCommanderSourceId == sourceId) null else sourceId
-            },
+            onOpenCommanderDamage = { playerId -> damageTargetPlayerId = playerId },
             onLongPressPlayer = { playerId -> editingPlayerId = playerId },
             onChangeLife = { playerId, delta ->
                 players = updatePlayerLife(players, playerId, delta)
             },
-            onChangeCommanderDamage = { targetId, sourceId, delta ->
-                players = updatePlayerCommanderDamage(players, targetId, sourceId, delta)
+            onChangePoison = { playerId, delta ->
+                players = updatePlayerPoison(players, playerId, delta)
+            }
+        )
+    }
+
+    if (showRollDialog) {
+        AlertDialog(
+            onDismissRequest = { showRollDialog = false },
+            title = { Text("Risultato Lancio") },
+            text = { Text(lastRollResult ?: "") },
+            confirmButton = {
+                Button(onClick = { showRollDialog = false }) {
+                    Text("OK")
+                }
+            }
+        )
+    }
+
+    damageTargetPlayer?.let { target ->
+        val opponents = visiblePlayers.filter { it.id != target.id }
+        CommanderDamageDialog(
+            targetPlayer = target,
+            opponents = opponents,
+            onDismiss = { damageTargetPlayerId = null },
+            onSetDamage = { sourceId, newDamage, slot ->
+                players = setPlayerCommanderDamage(players, target.id, sourceId, newDamage, slot)
             }
         )
     }
@@ -1166,8 +2236,8 @@ private fun TableCombatPage(allCards: List<CardEntity>) {
             tableLayout = tableLayout,
             onNumPlayersChange = { newCount ->
                 numPlayers = newCount.coerceIn(MIN_PLAYERS, MAX_PLAYERS)
-                if (activeCommanderSourceId != null && activeCommanderSourceId!! > numPlayers) {
-                    activeCommanderSourceId = null
+                if (damageTargetPlayerId != null && damageTargetPlayerId!! > numPlayers) {
+                    damageTargetPlayerId = null
                 }
             },
             onLayoutChange = { tableLayout = it },
@@ -1195,23 +2265,19 @@ private fun TableCombatPage(allCards: List<CardEntity>) {
 private fun PlayersCollectionLayout(
     players: List<CommanderPlayerState>,
     layoutMode: TableLayoutMode,
-    activeCommanderSource: CommanderPlayerState?,
     modifier: Modifier = Modifier,
-    onSelectActiveCommander: (Int) -> Unit,
+    onOpenCommanderDamage: (Int) -> Unit,
     onLongPressPlayer: (Int) -> Unit,
     onChangeLife: (Int, Int) -> Unit,
-    onChangeCommanderDamage: (Int, Int, Int) -> Unit
+    onChangePoison: (Int, Int) -> Unit
 ) {
     val itemContent: @Composable (CommanderPlayerState) -> Unit = { player ->
         PlayerTableCard(
             player = player,
-            activeCommanderSource = activeCommanderSource,
-            onSelectActiveCommander = { onSelectActiveCommander(player.id) },
+            onOpenCommanderDamage = { onOpenCommanderDamage(player.id) },
             onLongPressCard = { onLongPressPlayer(player.id) },
             onChangeLife = { delta -> onChangeLife(player.id, delta) },
-            onChangeCommanderDamage = { sourceId, delta ->
-                onChangeCommanderDamage(player.id, sourceId, delta)
-            }
+            onChangePoison = { delta -> onChangePoison(player.id, delta) }
         )
     }
 
@@ -1248,11 +2314,10 @@ private fun PlayersCollectionLayout(
 @Composable
 private fun PlayerTableCard(
     player: CommanderPlayerState,
-    activeCommanderSource: CommanderPlayerState?,
-    onSelectActiveCommander: (Int) -> Unit,
+    onOpenCommanderDamage: () -> Unit,
     onLongPressCard: () -> Unit,
     onChangeLife: (Int) -> Unit,
-    onChangeCommanderDamage: (Int, Int) -> Unit
+    onChangePoison: (Int) -> Unit
 ) {
     val assignedCards = remember(player.commanderCard, player.partnerCard, player.companionCard) {
         listOfNotNull(
@@ -1262,10 +2327,11 @@ private fun PlayerTableCard(
         )
     }
 
-    val showCommanderDamageForOther = activeCommanderSource != null && activeCommanderSource.id != player.id
-    val currentCmdScore = activeCommanderSource?.let { src ->
-        player.commanderDamageFrom[src.id] ?: INITIAL_COMMANDER_SCORE
-    } ?: INITIAL_COMMANDER_SCORE
+    val totalCommanderDamageTaken = remember(player.commanderDamageFrom, player.partnerDamageFrom) {
+        val mainSum = player.commanderDamageFrom.values.sumOf { it.coerceIn(0, MAX_COMMANDER_DAMAGE) }
+        val partnerSum = player.partnerDamageFrom.values.sumOf { it.coerceIn(0, MAX_COMMANDER_DAMAGE) }
+        mainSum + partnerSum
+    }
 
     Card(
         modifier = Modifier
@@ -1289,35 +2355,56 @@ private fun PlayerTableCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(text = "Vita: ${player.life}")
+                    Text(
+                        text = "Veleno: ${player.poisonCounters}",
+                        color = Color(0xFF4CAF50)
+                    )
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { onChangeLife(-1) }) {
-                        Text("-", style = MaterialTheme.typography.titleLarge)
+                Column(horizontalAlignment = Alignment.End) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { onChangeLife(-1) },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Text("-", style = MaterialTheme.typography.titleMedium)
+                        }
+                        IconButton(
+                            onClick = { onChangeLife(1) },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Aumenta Vita"
+                            )
+                        }
                     }
-                    IconButton(onClick = { onChangeLife(1) }) {
-                        Icon(
-                            imageVector = Icons.Default.Add,
-                            contentDescription = "Aumenta Vita"
-                        )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { onChangePoison(-1) },
+                            enabled = player.poisonCounters > 0,
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Text("-", style = MaterialTheme.typography.titleSmall)
+                        }
+                        IconButton(
+                            onClick = { onChangePoison(1) },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Aumenta Veleno",
+                                tint = Color(0xFF4CAF50)
+                            )
+                        }
                     }
                 }
             }
 
             player.commanderCard?.let { cmdCard ->
-                val isSelectedSource = activeCommanderSource?.id == player.id
                 Surface(
                     shape = RoundedCornerShape(6.dp),
-                    color = if (isSelectedSource) {
-                        MaterialTheme.colorScheme.primaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant
-                    },
-                    modifier = Modifier
-                        .padding(top = 6.dp)
-                        .combinedClickable(
-                            onLongClick = { onSelectActiveCommander(player.id) },
-                            onClick = {}
-                        )
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp)
                 ) {
                     Text(
                         text = "Cmd: ${cmdCard.name}",
@@ -1330,40 +2417,35 @@ private fun PlayerTableCard(
                 }
             }
 
-            if (showCommanderDamageForOther) {
-                val sourcePlayer = activeCommanderSource ?: return@Column
+            player.partnerCard?.let { partnerCard ->
                 Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp)
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Vs ${sourcePlayer.commanderCard?.name ?: sourcePlayer.name}: $currentCmdScore",
-                            style = MaterialTheme.typography.labelLarge,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(onClick = { onChangeCommanderDamage(sourcePlayer.id, -1) }) {
-                            Text("-", style = MaterialTheme.typography.titleMedium)
-                        }
-                        IconButton(onClick = { onChangeCommanderDamage(sourcePlayer.id, 1) }) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = "Aumenta Punteggio Comandante"
-                            )
-                        }
-                    }
+                    Text(
+                        text = "Partner: ${partnerCard.name}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
                 }
+            }
+
+            OutlinedButton(
+                onClick = onOpenCommanderDamage,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp)
+            ) {
+                val badge = if (totalCommanderDamageTaken > 0) " ($totalCommanderDamageTaken)" else ""
+                Text(
+                    text = "Danni Cmd$badge",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             if (assignedCards.isNotEmpty()) {

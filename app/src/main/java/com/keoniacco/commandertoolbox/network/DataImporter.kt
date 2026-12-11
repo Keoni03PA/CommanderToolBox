@@ -7,6 +7,7 @@ import com.keoniacco.commandertoolbox.models.CardDao
 import com.keoniacco.commandertoolbox.models.CardEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
@@ -20,29 +21,34 @@ class DataImporter(
         folderName: String = "cards_db",
         onProgress: (Float, String) -> Unit = { _, _ -> }
     ): Int = withContext(Dispatchers.IO) {
-        val assetFiles = context.assets.list(folderName)
-            ?.filter { it.endsWith(".json", ignoreCase = true) }
-            ?.sorted()
-            ?: emptyList()
-
-        if (assetFiles.isEmpty()) {
-            onProgress(0.95f, "Nessun pacchetto trovato in assets/$folderName")
-            return@withContext 0
+        val explicitFiles = (1..33).map { index ->
+            "cards_${index.toString().padStart(3, '0')}.json"
         }
 
         var totalImported = 0
-        assetFiles.forEachIndexed { fileIndex, fileName ->
+        explicitFiles.forEachIndexed { fileIndex, fileName ->
             val assetPath = "$folderName/$fileName"
-            val progress = 0.10f + ((fileIndex.toFloat() / assetFiles.size.toFloat()) * 0.85f)
-            onProgress(progress, "Caricamento $fileName (${fileIndex + 1}/${assetFiles.size})...")
+            val progress = 0.10f + ((fileIndex.toFloat() / explicitFiles.size.toFloat()) * 0.85f)
+            onProgress(progress, "Caricamento $fileName (${fileIndex + 1}/${explicitFiles.size})...")
 
-            context.assets.open(assetPath).use { inputStream ->
-                totalImported += parseStreamIntoDatabase(inputStream, totalImported)
+            try {
+                context.assets.open(assetPath).use { inputStream ->
+                    totalImported += parseStreamIntoDatabase(inputStream, totalImported)
+                }
+            } catch (_: FileNotFoundException) {
+                // Chunk assente: prosegue
             }
         }
 
         onProgress(0.98f, "Importate $totalImported carte locali")
         totalImported
+    }
+
+    suspend fun importStream(
+        inputStream: InputStream,
+        startIndex: Int = 0
+    ): Int = withContext(Dispatchers.IO) {
+        parseStreamIntoDatabase(inputStream, startIndex)
     }
 
     suspend fun syncDatabaseFromUrl(
