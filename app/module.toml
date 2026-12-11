@@ -1,0 +1,66 @@
+version = 2
+
+[module]
+type = "android-app"
+name = "app"
+languageLevel = "JAVA_8"
+output = "build/classes"
+
+[sourceSets.androidTest]
+scope = "TEST_IMPLEMENTATION"
+java = ["src/androidTest/java", "src/androidTest/kotlin"]
+resources = ["src/androidTest/resources"]
+
+[sourceSets.debug]
+scope = "IMPLEMENTATION"
+aidl = ["src/debug/aidl"]
+assets = ["src/debug/assets"]
+java = ["src/debug/java", "src/debug/kotlin"]
+jniLibs = ["src/debug/jniLibs"]
+res = ["src/debug/res"]
+resources = ["src/debug/resources"]
+
+[sourceSets.main]
+scope = "IMPLEMENTATION"
+aidl = ["src/main/aidl"]
+assets = ["src/main/assets"]
+java = ["src/main/java", "src/main/kotlin"]
+jniLibs = ["src/main/jniLibs"]
+res = ["src/main/res"]
+resources = ["src/main/resources"]
+
+[sourceSets.release]
+scope = "IMPLEMENTATION"
+aidl = ["src/release/aidl"]
+assets = ["src/release/assets"]
+java = ["src/release/java", "src/release/kotlin"]
+jniLibs = ["src/release/jniLibs"]
+res = ["src/release/res"]
+resources = ["src/release/resources"]
+
+[sourceSets.test]
+scope = "TEST_IMPLEMENTATION"
+java = ["src/test/java", "src/test/kotlin"]
+resources = ["src/test/resources"]
+
+[dependencies]
+implementation = [{ platform = "androidx.compose:compose-bom:2025.02.00" }, "androidx.compose.ui:ui", "androidx.compose.material3:material3", "androidx.activity:activity-compose:1.10.0", "androidx.lifecycle:lifecycle-runtime-ktx:2.8.7", "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0", "org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3", "kotlin-stdlib", "androidx.room:room-runtime:2.8.4", "com.github.bumptech.glide:glide:5.0.9", "org.jetbrains.kotlin:kotlin-parcelize-runtime:2.4.0", "com.google.dagger:hilt-android:2.60.1", "com.squareup.moshi:moshi:1.15.2", "androidx.compose.material:material-icons-extended:1.7.8", "androidx.compose.material:material-icons-extended:1.7.8"]
+
+[android]
+namespace = "com.keoniacco.commandertoolbox"
+compileSdk = 35
+minSdk = 26
+targetSdk = 35
+manifest = "src/main/AndroidManifest.xml"
+versionCode = 1
+versionName = "1.0"
+isApplication = true
+manifestPlaceholders = []
+buildConfigFields = []
+buildTypes = [{ name = "debug", debuggable = true, minifyEnabled = false, shrinkResources = false }, { name = "release", debuggable = false, minifyEnabled = false, shrinkResources = false, proguardFiles = ["proguard-android-optimize.txt", "proguard-rules.pro"], signingConfig = "release" }]
+coreLibraryDesugaringEnabled = false
+nonTransitiveRClass = true
+compose = true
+serialization = true
+buildConfig = false
+kspProcessors = ["room"]
