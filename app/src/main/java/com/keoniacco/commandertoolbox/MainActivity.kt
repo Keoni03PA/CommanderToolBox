@@ -85,9 +85,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import com.keoniacco.commandertoolbox.combos.CardCombo
-import com.keoniacco.commandertoolbox.combos.ComboCatalog
 import com.keoniacco.commandertoolbox.data.AppDatabase
+import com.keoniacco.commandertoolbox.data.CardCombo
+import com.keoniacco.commandertoolbox.data.ComboCatalog
 import com.keoniacco.commandertoolbox.data.RulingsCatalog
 import com.keoniacco.commandertoolbox.models.CardEntity
 import com.keoniacco.commandertoolbox.models.sanitizeCardEntities
@@ -1261,7 +1261,11 @@ private fun CollectionTrackerDialog(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = if (isOwned) "Posseduta • ~${formatEuroEstimate(bestEstimatedPriceEur(card))}" else "Mancante • ~${formatEuroEstimate(bestEstimatedPriceEur(card))}",
+                                        text = if (isOwned) {
+                                            "Posseduta • ~${formatEuroEstimate(bestEstimatedPriceEur(card))}"
+                                        } else {
+                                            "Mancante • ~${formatEuroEstimate(bestEstimatedPriceEur(card))}"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (isOwned) {
                                             MaterialTheme.colorScheme.onPrimaryContainer
@@ -1596,14 +1600,24 @@ private fun DecklistImportAndSaveDialog(
     var isFetchingCombos by remember { mutableStateOf(false) }
     var detectedCombos by remember { mutableStateOf<List<CardCombo>>(emptyList()) }
 
+    LaunchedEffect(hasAnalyzed, parsedEntries) {
+        if (hasAnalyzed && parsedEntries.isNotEmpty()) {
+            isFetchingCombos = true
+            val cardNames = parsedEntries.map { it.cardName.trim() }.toSet()
+            detectedCombos = ComboCatalog.findTwoCardCombos(context, cardNames)
+            isFetchingCombos = false
+        } else if (!hasAnalyzed) {
+            isFetchingCombos = false
+            detectedCombos = emptyList()
+        }
+    }
+
     fun runAnalysis(rawText: String) {
         val entries = parseDecklistText(rawText, allCards)
         parsedEntries = entries
         analyzedPower = estimatePowerLevel(entries)
         analyzedBracket = estimateBracket(analyzedPower)
         hasAnalyzed = true
-        isFetchingCombos = true
-        detectedCombos = emptyList()
     }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -1738,13 +1752,6 @@ private fun DecklistImportAndSaveDialog(
                             style = MaterialTheme.typography.bodySmall
                         )
 
-                        LaunchedEffect(parsedEntries) {
-                            isFetchingCombos = true
-                            val cardNames = parsedEntries.map { it.cardName.trim() }.toSet()
-                            detectedCombos = ComboCatalog.findTwoCardCombos(context, cardNames)
-                            isFetchingCombos = false
-                        }
-
                         if (isFetchingCombos) {
                             Spacer(modifier = Modifier.height(6.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1778,7 +1785,14 @@ private fun DecklistImportAndSaveDialog(
                                             fontWeight = FontWeight.SemiBold,
                                             color = MaterialTheme.colorScheme.onPrimaryContainer
                                         )
-                                        Spacer(modifier = Modifier.height(2.dp))
+                                        if (combo.explanation.isNotBlank()) {
+                                            Text(
+                                                text = combo.explanation,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(4.dp))
                                     }
                                 }
                             }
@@ -2242,7 +2256,7 @@ private fun DeckDetailDialog(
 
                 if (isFetching) {
                     Spacer(modifier = Modifier.height(8.dp))
-                    CircularProgressIndicator(modifier = Modifier.height(20.dp))
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp))
                 } else if (detectedCombos.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Card(
@@ -2260,9 +2274,19 @@ private fun DeckDetailDialog(
                                 Text(
                                     text = "${combo.name} (${combo.card1} + ${combo.card2})",
                                     style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (combo.explanation.isNotBlank()) {
+                                    Text(
+                                        text = combo.explanation,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
                             }
                         }
                     }

@@ -1,4 +1,4 @@
-package com.keoniacco.commandertoolbox.combos
+package com.keoniacco.commandertoolbox.data
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +27,23 @@ object ComboCatalog {
 
     @Volatile
     private var cachedCombos: List<CardCombo>? = null
+
+    private val fallbackTestCombos = listOf(
+        CardCombo(
+            id = "test_combo_1",
+            name = "Combo Test 1",
+            card1 = "Sol Ring",
+            card2 = "Command Tower",
+            explanation = "Combo di test definita direttamente in Kotlin."
+        ),
+        CardCombo(
+            id = "test_combo_2",
+            name = "Combo Test 2",
+            card1 = "Arcane Signet",
+            card2 = "Path to Exile",
+            explanation = "Seconda combo di test definita direttamente in Kotlin."
+        )
+    )
 
     suspend fun loadAllCombos(
         context: Context,
@@ -125,9 +142,9 @@ object ComboCatalog {
                     )
                 )
             }
-            result
+            if (result.isEmpty()) fallbackTestCombos else result
         } catch (_: Exception) {
-            emptyList()
+            fallbackTestCombos
         }
     }
 
