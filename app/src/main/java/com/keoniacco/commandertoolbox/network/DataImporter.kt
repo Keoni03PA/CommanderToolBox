@@ -5,6 +5,7 @@ import android.util.JsonReader
 import android.util.JsonToken
 import com.keoniacco.commandertoolbox.models.CardDao
 import com.keoniacco.commandertoolbox.models.CardEntity
+import com.keoniacco.commandertoolbox.utils.defaultGameChangerCardNames
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -14,6 +15,7 @@ import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 class DataImporter(
     private val cardDao: CardDao,
@@ -26,6 +28,42 @@ class DataImporter(
         private const val LEGACY_STATIC_BULK_URL =
             "https://data.scryfall.io/oracle-cards/oracle-cards-default.json"
         private const val USER_AGENT = "CommanderToolbox/1.9.0"
+
+        private val multiSpaceRegex = Regex("""\s+""")
+
+        private fun normalizeCardLookupName(raw: String): String {
+            return raw
+                .replace("’", "'")
+                .replace("‘", "'")
+                .replace("`", "'")
+                .replace("´", "'")
+                .replace(multiSpaceRegex, " ")
+                .trim()
+                .lowercase(Locale.ROOT)
+        }
+
+        fun isGameChanger(
+            cardName: String,
+            gameChangerNames: Set<String> = defaultGameChangerCardNames
+        ): Boolean {
+            val clean = normalizeCardLookupName(cardName)
+            if (clean.isEmpty() || gameChangerNames.isEmpty()) return false
+
+            val normalizedPool = gameChangerNames
+                .map(::normalizeCardLookupName)
+                .filter { it.isNotEmpty() }
+                .toSet()
+
+            if (clean in normalizedPool) return true
+
+            val frontDoubleSlash = clean.substringBefore(" // ").trim()
+            if (frontDoubleSlash.isNotEmpty() && frontDoubleSlash in normalizedPool) return true
+
+            val frontSingleSlash = clean.substringBefore("/").trim()
+            if (frontSingleSlash.isNotEmpty() && frontSingleSlash in normalizedPool) return true
+
+            return false
+        }
     }
 
     suspend fun importAllChunksFromAssets(

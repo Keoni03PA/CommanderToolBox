@@ -2,6 +2,7 @@ package com.keoniacco.commandertoolbox.network
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -20,6 +21,7 @@ interface DeckImporter {
 
 private object WorkerDeckProxyClient {
     const val DEFAULT_WORKER_PROXY_URL = "https://commander-toolbox-decks.palumbo-g-manuel.workers.dev"
+    private const val USER_AGENT = "CommanderToolbox/2.0"
 
     fun fetchFromWorker(
         proxyBaseUrl: String,
@@ -42,7 +44,7 @@ private object WorkerDeckProxyClient {
                 readTimeout = 20000
                 instanceFollowRedirects = true
                 requestMethod = "GET"
-                setRequestProperty("User-Agent", "CommanderToolbox/1.1")
+                setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Accept", "application/json")
             }
 
@@ -54,35 +56,60 @@ private object WorkerDeckProxyClient {
             }
 
             if (code != HttpURLConnection.HTTP_OK) {
-                val serverError = body.takeIf { it.isNotBlank() }?.let {
-                    try {
-                        JSONObject(it).optString("error").takeIf { err -> err.isNotBlank() }
-                    } catch (_: Exception) {
-                        null
-                    }
-                }
+                val serverError = extractWorkerError(body)
                 return Result.failure(
                     IllegalStateException(serverError ?: "HTTP $code dal proxy Worker")
                 )
             }
 
-            val obj = JSONObject(body)
-            val deckName = obj.optString("deckName").takeIf { it.isNotBlank() }
-            val decklistText = obj.optString("decklistText").trim()
-            if (decklistText.isEmpty()) {
-                return Result.failure(IllegalStateException("Decklist vuota restituita dal Worker"))
+            if (body.isBlank()) {
+                return Result.failure(IllegalStateException("Risposta vuota dal Worker"))
             }
 
-            Result.success(
-                ImportedDeckData(
-                    deckName = deckName,
-                    decklistText = decklistText
+            val trimmed = body.trim()
+            if (trimmed.startsWith("{")) {
+                val obj = JSONObject(trimmed)
+                val deckName = obj.optString("deckName")
+                    .ifBlank { obj.optString("name") }
+                    .takeIf { it.isNotBlank() }
+                val decklistText = obj.optString("decklistText")
+                    .ifBlank { obj.optString("decklist") }
+                    .trim()
+
+                if (decklistText.isEmpty()) {
+                    return Result.failure(IllegalStateException("Decklist vuota restituita dal Worker"))
+                }
+
+                Result.success(
+                    ImportedDeckData(
+                        deckName = deckName,
+                        decklistText = decklistText
+                    )
                 )
-            )
+            } else {
+                Result.success(
+                    ImportedDeckData(
+                        deckName = deckIdentifier.trim().takeIf { it.isNotBlank() },
+                        decklistText = trimmed
+                    )
+                )
+            }
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
             connection?.disconnect()
+        }
+    }
+
+    private fun extractWorkerError(rawBody: String): String? {
+        if (rawBody.isBlank()) return null
+        return try {
+            val obj = JSONObject(rawBody.trim())
+            obj.optString("error")
+                .ifBlank { obj.optString("message") }
+                .takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
         }
     }
 }
@@ -200,7 +227,7 @@ class MoxfieldDeckImporter(
             appendBoard(root.optJSONObject("mainboard"))
         }
 
-        val lines = quantitiesByCard.map { (name, qty) -> "$qty $name" }
+        val lines = quantitiesByCard.map { (name, qty) -> "$qty$name" }
         if (lines.isEmpty()) {
             return Result.failure(IllegalStateException("Nessuna carta trovata nel deck Moxfield"))
         }
@@ -237,14 +264,17 @@ class ArchidektDeckImporter(
     override val sourceName: String = "Archidekt"
 
     override fun canHandle(urlOrId: String): Boolean {
-        return urlOrId.contains("archidekt.com/decks/", ignoreCase = true)
+        val trimmed = urlOrId.trim()
+        if (trimmed.isEmpty()) return false
+        if (trimmed.contains("archidekt.com/decks/", ignoreCase = true)) return true
+        return extractDeckId(trimmed) != null
     }
 
     override suspend fun fetchDecklist(urlOrId: String): Result<ImportedDeckData> =
         withContext(Dispatchers.IO) {
             val deckId = extractDeckId(urlOrId)
                 ?: return@withContext Result.failure(
-                    IllegalArgumentException("Link Archidekt non valido")
+                    IllegalArgumentException("Link o ID Archidekt non valido")
                 )
 
             val apiUrl = "https://archidekt.com/api/decks/$deckId/"
@@ -298,7 +328,7 @@ class ArchidektDeckImporter(
         val deckName = root.optString("name").takeIf { it.isNotBlank() }
 
         val excludedCategories = HashSet<String>()
-        val categoriesArray = root.optJSONArray("categories")
+        val categoriesArray: JSONArray? = root.optJSONArray("categories")
         if (categoriesArray != null) {
             for (i in 0 until categoriesArray.length()) {
                 val catObj = categoriesArray.optJSONObject(i) ?: continue
@@ -352,8 +382,8 @@ class ArchidektDeckImporter(
         }
 
         val lines = ArrayList<String>(commanderQuantities.size + mainboardQuantities.size)
-        commanderQuantities.forEach { (name, qty) -> lines.add("$qty $name") }
-        mainboardQuantities.forEach { (name, qty) -> lines.add("$qty $name") }
+        commanderQuantities.forEach { (name, qty) -> lines.add("$qty$name") }
+        mainboardQuantities.forEach { (name, qty) -> lines.add("$qty$name") }
 
         if (lines.isEmpty()) {
             return Result.failure(IllegalStateException("Nessuna carta valida trovata nel deck Archidekt"))
@@ -368,8 +398,12 @@ class ArchidektDeckImporter(
     }
 
     private fun extractDeckId(input: String): String? {
-        val regex = Regex("""archidekt\.com/decks/(\d+)""", RegexOption.IGNORE_CASE)
-        return regex.find(input.trim())?.groupValues?.get(1)
+        val trimmed = input.trim()
+        if (trimmed.isEmpty()) return null
+        val urlRegex = Regex("""archidekt\.com/decks/(\d+)""", RegexOption.IGNORE_CASE)
+        urlRegex.find(trimmed)?.groupValues?.get(1)?.let { return it }
+        if (trimmed.matches(Regex("""\d{3,}"""))) return trimmed
+        return null
     }
 }
 
@@ -379,7 +413,10 @@ class TappedOutDeckImporter(
     override val sourceName: String = "TappedOut"
 
     override fun canHandle(urlOrId: String): Boolean {
-        return urlOrId.contains("tappedout.net/mtg-decks/", ignoreCase = true)
+        val trimmed = urlOrId.trim()
+        if (trimmed.isEmpty()) return false
+        return trimmed.contains("tappedout.net/mtg-decks/", ignoreCase = true) ||
+            trimmed.contains("tappedout.net/mtg-decks/", ignoreCase = false)
     }
 
     override suspend fun fetchDecklist(urlOrId: String): Result<ImportedDeckData> =
@@ -504,7 +541,7 @@ class TappedOutDeckImporter(
                 val qty = match.groupValues[1].toIntOrNull()?.coerceAtLeast(1) ?: 1
                 val cardName = match.groupValues[2].trim()
                 if (cardName.isNotEmpty()) {
-                    result.add("$qty $cardName")
+                    result.add("$qty$cardName")
                 }
             } else if (withoutTags.isNotEmpty()) {
                 result.add("1 $withoutTags")
@@ -532,10 +569,14 @@ object DeckImporterRegistry {
     }
 
     suspend fun importFromUrl(urlOrId: String): Result<ImportedDeckData> {
-        val importer = resolveImporter(urlOrId)
+        val cleanInput = urlOrId.trim()
+        if (cleanInput.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Inserisci un link o ID deck valido"))
+        }
+        val importer = resolveImporter(cleanInput)
             ?: return Result.failure(
                 IllegalArgumentException("Piattaforma o link non supportato")
             )
-        return importer.fetchDecklist(urlOrId)
+        return importer.fetchDecklist(cleanInput)
     }
 }

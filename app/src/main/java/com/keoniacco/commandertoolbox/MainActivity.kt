@@ -93,12 +93,17 @@ import com.keoniacco.commandertoolbox.models.CardEntity
 import com.keoniacco.commandertoolbox.models.sanitizeCardEntities
 import com.keoniacco.commandertoolbox.network.DataImporter
 import com.keoniacco.commandertoolbox.network.DeckImporterRegistry
+import com.keoniacco.commandertoolbox.utils.DeckEvaluation
 import com.keoniacco.commandertoolbox.utils.EntryStatus
 import com.keoniacco.commandertoolbox.utils.ParsedDeckEntry
 import com.keoniacco.commandertoolbox.utils.SavedDeck
-import com.keoniacco.commandertoolbox.utils.estimateBracket
-import com.keoniacco.commandertoolbox.utils.estimatePowerLevel
+import com.keoniacco.commandertoolbox.utils.SpellbookBracketEstimate
+import com.keoniacco.commandertoolbox.utils.evaluateDeck
+import com.keoniacco.commandertoolbox.utils.fetchScryfallAlternativeCard
+import com.keoniacco.commandertoolbox.utils.fetchSpellbookBracketEstimate
+import com.keoniacco.commandertoolbox.utils.findGameChangersInEntries
 import com.keoniacco.commandertoolbox.utils.parseDecklistText
+import com.keoniacco.commandertoolbox.utils.resolveEntriesWithScryfallAlternatives
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -127,6 +132,10 @@ private const val MIN_PLAYERS = 2
 private const val MAX_PLAYERS = 10
 private const val DEVELOPER_MOXFIELD_URL =
     "https://www.moxfield.com/users/KeoniAcco"
+private const val DEVELOPER_ARCHIDEKT_URL =
+    "https://archidekt.com/u/KeoniAcco"
+private const val DEVELOPER_GITHUB_URL =
+    "https://github.com/Keoni03PA"
 
 private data class CardRulingItem(
     val source: String,
@@ -581,9 +590,11 @@ class MainActivity : ComponentActivity() {
                 val coroutineScope = rememberCoroutineScope()
                 var syncJob by remember { mutableStateOf<Job?>(null) }
                 var allCards by remember { mutableStateOf<List<CardEntity>>(emptyList()) }
+                var onlineScryfallCardsCount by remember { mutableIntStateOf(0) }
+                var onlineWorkerCombosCount by remember { mutableIntStateOf(0) }
                 var isSyncingDb by remember { mutableStateOf(true) }
                 var syncProgress by remember { mutableFloatStateOf(0.05f) }
-                var syncStatusMessage by remember { mutableStateOf("Caricamento database locale...") }
+                var syncStatusMessage by remember { mutableStateOf("Caricamento database locale Scryfall...") }
 
                 suspend fun reloadCardsFromDb(): List<CardEntity> {
                     val loaded = try {
@@ -593,6 +604,13 @@ class MainActivity : ComponentActivity() {
                     }
                     allCards = loaded
                     return loaded
+                }
+
+                suspend fun resolveMissingCardFromScryfall(cardName: String): CardEntity? {
+                    return fetchScryfallAlternativeCard(cardName)?.also { _ ->
+                        onlineScryfallCardsCount += 1
+                        reloadCardsFromDb()
+                    }
                 }
 
                 suspend fun importExplicitAssetChunks(
@@ -627,7 +645,7 @@ class MainActivity : ComponentActivity() {
                     syncJob = coroutineScope.launch {
                         isSyncingDb = true
                         syncProgress = 0.05f
-                        syncStatusMessage = "Controllo database locale..."
+                        syncStatusMessage = "Controllo database locale Scryfall..."
 
                         try {
                             val existingCount = try {
@@ -637,7 +655,7 @@ class MainActivity : ComponentActivity() {
                             }
 
                             if (forceReimportAssets || existingCount == 0) {
-                                syncStatusMessage = "Importazione pacchetti carte locali..."
+                                syncStatusMessage = "Importazione pacchetti carte locali Scryfall..."
                                 val importedChunks = importExplicitAssetChunks { progress, message ->
                                     syncProgress = (progress * 0.85f).coerceIn(0.05f, 0.85f)
                                     syncStatusMessage = message
@@ -653,11 +671,11 @@ class MainActivity : ComponentActivity() {
                                 }
                             } else {
                                 syncProgress = 0.65f
-                                syncStatusMessage = "Lettura carte dal database locale..."
+                                syncStatusMessage = "Lettura carte dal database locale Scryfall..."
                             }
 
                             syncProgress = 0.88f
-                            syncStatusMessage = "Caricamento catalogo combo locali..."
+                            syncStatusMessage = "Caricamento combo a 2 carte locali..."
                             ComboCatalog.loadOrderedComboLists(
                                 context = this@MainActivity,
                                 forceReload = forceReimportAssets
@@ -666,7 +684,7 @@ class MainActivity : ComponentActivity() {
                             syncProgress = 0.95f
                             val cards = reloadCardsFromDb()
                             syncProgress = 1.0f
-                            syncStatusMessage = "Database pronto (${cards.size} carte)"
+                            syncStatusMessage = "Database Scryfall locale pronto (${cards.size} carte)"
                         } catch (e: Exception) {
                             reloadCardsFromDb()
                             syncProgress = 1.0f
@@ -683,16 +701,17 @@ class MainActivity : ComponentActivity() {
                     syncJob = coroutineScope.launch {
                         isSyncingDb = true
                         syncProgress = 0.10f
-                        syncStatusMessage = "Aggiornamento da Scryfall in corso..."
+                        syncStatusMessage = "Aggiornamento online da Scryfall in corso..."
 
                         try {
-                            importer.syncDatabaseFromUrl(SCRYFALL_BULK_URL) { progress, message ->
+                            val imported = importer.syncDatabaseFromUrl(SCRYFALL_BULK_URL) { progress, message ->
                                 syncProgress = progress
                                 syncStatusMessage = message
                             }
+                            onlineScryfallCardsCount += imported
                             val cards = reloadCardsFromDb()
                             syncProgress = 1.0f
-                            syncStatusMessage = "Aggiornamento completato (${cards.size} carte)"
+                            syncStatusMessage = "Aggiornamento Scryfall completato (${cards.size} carte)"
                         } catch (e: Exception) {
                             reloadCardsFromDb()
                             syncProgress = 1.0f
@@ -716,11 +735,17 @@ class MainActivity : ComponentActivity() {
                 ) {
                     CommanderToolboxApp(
                         allCards = allCards,
+                        onlineScryfallCardsCount = onlineScryfallCardsCount,
+                        onlineWorkerCombosCount = onlineWorkerCombosCount,
+                        onOnlineWorkerCombosUpdated = { newCount ->
+                            onlineWorkerCombosCount = newCount
+                        },
                         isSyncingDb = isSyncingDb,
                         syncProgress = syncProgress,
                         syncStatusMessage = syncStatusMessage,
                         onReloadLocalAssets = { initializeLocalData(forceReimportAssets = true) },
-                        onForceSyncDatabase = ::syncFromRemoteScryfall
+                        onForceSyncDatabase = ::syncFromRemoteScryfall,
+                        onResolveMissingCard = ::resolveMissingCardFromScryfall
                     )
                 }
             }
@@ -731,11 +756,15 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun CommanderToolboxApp(
     allCards: List<CardEntity>,
+    onlineScryfallCardsCount: Int,
+    onlineWorkerCombosCount: Int,
+    onOnlineWorkerCombosUpdated: (Int) -> Unit,
     isSyncingDb: Boolean,
     syncProgress: Float,
     syncStatusMessage: String,
     onReloadLocalAssets: () -> Unit,
-    onForceSyncDatabase: () -> Unit
+    onForceSyncDatabase: () -> Unit,
+    onResolveMissingCard: suspend (String) -> CardEntity?
 ) {
     var currentPage by remember { mutableStateOf(AppPage.DECKS) }
     var savedDecks by remember { mutableStateOf<List<SavedDeck>>(emptyList()) }
@@ -795,12 +824,17 @@ fun CommanderToolboxApp(
                                     selectedDeckId = null
                                 }
                             },
-                            onOpenDeck = { deck -> selectedDeckId = deck.id }
+                            onOpenDeck = { deck -> selectedDeckId = deck.id },
+                            onResolveMissingCard = onResolveMissingCard,
+                            onOnlineWorkerCombosUpdated = onOnlineWorkerCombosUpdated
                         )
 
                         AppPage.TABLE -> TableCombatPage(allCards = allCards)
 
-                        AppPage.SEARCH -> SingleCardSearchPage(allCards = allCards)
+                        AppPage.SEARCH -> SingleCardSearchPage(
+                            allCards = allCards,
+                            onResolveMissingCard = onResolveMissingCard
+                        )
 
                         AppPage.COLLECTION -> CollectionPage(
                             allCards = allCards,
@@ -810,7 +844,9 @@ fun CommanderToolboxApp(
 
                         AppPage.SETTINGS -> SettingsPage(
                             backgroundSettings = backgroundSettings,
-                            cardsCount = allCards.size,
+                            localScryfallCardsCount = allCards.size,
+                            onlineScryfallCardsCount = onlineScryfallCardsCount,
+                            onlineWorkerCombosCount = onlineWorkerCombosCount,
                             onUpdateBackground = { backgroundSettings = it },
                             onReloadLocalAssets = onReloadLocalAssets,
                             onSyncDatabase = onForceSyncDatabase
@@ -822,6 +858,7 @@ fun CommanderToolboxApp(
             selectedDeck?.let { deck ->
                 DeckDetailDialog(
                     deck = deck,
+                    onOnlineWorkerCombosUpdated = onOnlineWorkerCombosUpdated,
                     onDismiss = { selectedDeckId = null },
                     onDelete = {
                         savedDecks = savedDecks.filterNot { it.id == deck.id }
@@ -829,6 +866,74 @@ fun CommanderToolboxApp(
                     }
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun DeckEvaluationCard(evaluation: DeckEvaluation) {
+    val plFormatted = String.format(Locale.ITALIAN, "%.1f", evaluation.powerLevel)
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Bracket Stimato: ${evaluation.bracket}",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+                Text(
+                    text = "Power Level: $plFormatted/10",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Bracket: ${evaluation.bracketReason}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer
+            )
+            evaluation.spellbookEstimate?.let { sb ->
+                val sbSummary = sb.estimatedBracket?.let { "Bracket $it" }
+                    ?: sb.rawLabel.ifBlank { "Analisi completata" }
+                val extraDetail = sb.reason.ifBlank {
+                    if (sb.comboTitles.isNotEmpty()) "Combo Spellbook: ${sb.comboTitles.size}" else ""
+                }
+                Text(
+                    text = if (extraDetail.isNotBlank()) {
+                        "Commander Spellbook: $sbSummary • $extraDetail"
+                    } else {
+                        "Commander Spellbook: $sbSummary"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+            }
+            if (evaluation.gameChangersCount > 0) {
+                Text(
+                    text = "Game Changers rilevati: ${evaluation.gameChangersCount}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+            }
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = "Power Level: ${evaluation.powerLevelReason}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer
+            )
         }
     }
 }
@@ -1523,7 +1628,9 @@ private fun DecksAndAnalysisPage(
     savedDecks: List<SavedDeck>,
     onAddDeck: (SavedDeck) -> Unit,
     onDeleteDeck: (String) -> Unit,
-    onOpenDeck: (SavedDeck) -> Unit
+    onOpenDeck: (SavedDeck) -> Unit,
+    onResolveMissingCard: suspend (String) -> CardEntity?,
+    onOnlineWorkerCombosUpdated: (Int) -> Unit
 ) {
     var showImportDialog by remember { mutableStateOf(false) }
 
@@ -1559,7 +1666,7 @@ private fun DecksAndAnalysisPage(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Premi \"Importa Decklist\", incolla la lista o un link Moxfield e premi \"Analizza\" per aggiungere un deck con Power Level e Bracket.",
+                        text = "Premi \"Importa Decklist\", incolla la lista o un link deck e premi \"Analizza\" per aggiungere un deck.",
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
@@ -1597,7 +1704,7 @@ private fun DecksAndAnalysisPage(
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = "Power Level: ${deck.powerLevel}/10  •  Bracket: ${deck.bracket}  •  Carte: $cardCount",
+                                    text = "Carte: $cardCount",
                                     style = MaterialTheme.typography.bodySmall
                                 )
                                 if (issueCount > 0) {
@@ -1626,7 +1733,9 @@ private fun DecksAndAnalysisPage(
             onSaveDeck = { deck ->
                 onAddDeck(deck)
                 showImportDialog = false
-            }
+            },
+            onResolveMissingCard = onResolveMissingCard,
+            onOnlineWorkerCombosUpdated = onOnlineWorkerCombosUpdated
         )
     }
 }
@@ -1658,7 +1767,9 @@ private fun DeckEntryRow(entry: ParsedDeckEntry) {
 private fun DecklistImportAndSaveDialog(
     allCards: List<CardEntity>,
     onDismiss: () -> Unit,
-    onSaveDeck: (SavedDeck) -> Unit
+    onSaveDeck: (SavedDeck) -> Unit,
+    onResolveMissingCard: suspend (String) -> CardEntity?,
+    onOnlineWorkerCombosUpdated: (Int) -> Unit
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -1666,33 +1777,88 @@ private fun DecklistImportAndSaveDialog(
     var moxfieldUrlInput by remember { mutableStateOf("") }
     var decklistInput by remember { mutableStateOf("") }
     var parsedEntries by remember { mutableStateOf<List<ParsedDeckEntry>>(emptyList()) }
-    var analyzedPower by remember { mutableIntStateOf(0) }
-    var analyzedBracket by remember { mutableIntStateOf(0) }
     var hasAnalyzed by remember { mutableStateOf(false) }
     var isFetchingMoxfield by remember { mutableStateOf(false) }
     var moxfieldError by remember { mutableStateOf<String?>(null) }
+    var isResolvingMissingCards by remember { mutableStateOf(false) }
+    var resolvedAlternativesDone by remember { mutableStateOf(false) }
     var isFetchingCombos by remember { mutableStateOf(false) }
     var detectedCombos by remember { mutableStateOf<List<CardCombo>>(emptyList()) }
+    var spellbookEstimate by remember { mutableStateOf<SpellbookBracketEstimate?>(null) }
 
-    LaunchedEffect(hasAnalyzed, parsedEntries) {
-        if (hasAnalyzed && parsedEntries.isNotEmpty()) {
-            isFetchingCombos = true
-            val cardNames = extractComboLookupCardNames(parsedEntries)
-            detectedCombos = ComboCatalog.findTwoCardCombos(context, cardNames)
-            isFetchingCombos = false
-        } else if (!hasAnalyzed) {
+    LaunchedEffect(hasAnalyzed, parsedEntries, resolvedAlternativesDone) {
+        if (!hasAnalyzed || parsedEntries.isEmpty()) {
             isFetchingCombos = false
             detectedCombos = emptyList()
+            spellbookEstimate = null
+            return@LaunchedEffect
+        }
+
+        val missingEntries = parsedEntries.filter { it.status == EntryStatus.ERROR_CARD && it.matchedCard == null }
+        if (missingEntries.isNotEmpty() && !resolvedAlternativesDone && !isResolvingMissingCards) {
+            isResolvingMissingCards = true
+            val resolvedList = resolveEntriesWithScryfallAlternatives(
+                entries = parsedEntries,
+                allCards = allCards
+            ) { missingName ->
+                onResolveMissingCard(missingName)
+            }
+            isResolvingMissingCards = false
+            resolvedAlternativesDone = true
+            parsedEntries = resolvedList
+            return@LaunchedEffect
+        }
+
+        isFetchingCombos = true
+        val cardNames = extractComboLookupCardNames(parsedEntries)
+        val localCombos = ComboCatalog.findTwoCardCombos(context, cardNames)
+        val onlineCombos = ComboCatalog.findOnlineCombosViaWorker(
+            cardNames = cardNames,
+            workerUrl = DataImporter.DEFAULT_WORKER_PROXY_URL
+        ).getOrDefault(emptyList())
+
+        onOnlineWorkerCombosUpdated(onlineCombos.size)
+
+        detectedCombos = (localCombos + onlineCombos).distinctBy { combo ->
+            combo.id.ifBlank { "${combo.card1.lowercase(Locale.ROOT)}|${combo.card2.lowercase(Locale.ROOT)}" }
+        }
+        spellbookEstimate = fetchSpellbookBracketEstimate(entries = parsedEntries)
+        isFetchingCombos = false
+    }
+
+    val deckEvaluation = remember(
+        hasAnalyzed,
+        parsedEntries,
+        detectedCombos,
+        spellbookEstimate,
+        isResolvingMissingCards,
+        isFetchingCombos
+    ) {
+        if (!hasAnalyzed || parsedEntries.isEmpty() || isResolvingMissingCards || isFetchingCombos) {
+            null
+        } else {
+            val gameChangerEntries = findGameChangersInEntries(parsedEntries)
+            val gameChangerNames = gameChangerEntries
+                .map { it.matchedCard?.name ?: it.cardName }
+                .toSet()
+            evaluateDeck(
+                entries = parsedEntries,
+                detectedCombos = detectedCombos,
+                gameChangerCardNames = gameChangerNames,
+                spellbookEstimate = spellbookEstimate
+            )
         }
     }
 
     fun runAnalysis(rawText: String) {
         val entries = parseDecklistText(rawText, allCards)
         parsedEntries = entries
-        analyzedPower = estimatePowerLevel(entries)
-        analyzedBracket = estimateBracket(analyzedPower)
+        resolvedAlternativesDone = false
+        spellbookEstimate = null
         hasAnalyzed = true
     }
+
+    val isBusy = isFetchingMoxfield || isFetchingCombos || isResolvingMissingCards
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = MaterialTheme.shapes.medium, modifier = Modifier.padding(12.dp)) {
@@ -1730,7 +1896,7 @@ private fun DecklistImportAndSaveDialog(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Button(
-                        enabled = !isFetchingMoxfield && !isFetchingCombos && moxfieldUrlInput.isNotBlank(),
+                        enabled = !isBusy && moxfieldUrlInput.isNotBlank(),
                         onClick = {
                             isFetchingMoxfield = true
                             moxfieldError = null
@@ -1781,6 +1947,7 @@ private fun DecklistImportAndSaveDialog(
                         onValueChange = {
                             decklistInput = it
                             hasAnalyzed = false
+                            resolvedAlternativesDone = false
                         },
                         label = { Text("Oppure incolla la decklist") },
                         placeholder = { Text("1 Sol Ring\n1 Command Tower") },
@@ -1792,17 +1959,23 @@ private fun DecklistImportAndSaveDialog(
 
                 item {
                     Button(
-                        enabled = !isFetchingCombos && !isFetchingMoxfield,
+                        enabled = !isBusy,
                         onClick = { runAnalysis(decklistInput) },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        if (isFetchingCombos) {
+                        if (isResolvingMissingCards || isFetchingCombos) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(18.dp),
                                 color = MaterialTheme.colorScheme.onPrimary
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Analizzando e cercando combo...")
+                            Text(
+                                if (isResolvingMissingCards) {
+                                    "Recupero nomi alternativi da Scryfall..."
+                                } else {
+                                    "Analizzando e cercando combo..."
+                                }
+                            )
                         } else {
                             Text("Analizza")
                         }
@@ -1817,22 +1990,33 @@ private fun DecklistImportAndSaveDialog(
 
                     item {
                         Text(
-                            text = "Power Level: $analyzedPower/10  •  Bracket: $analyzedBracket",
-                            style = MaterialTheme.typography.titleSmall,
+                            text = "Carte: $totalCards | Valide: $validCount | Non adatte: $illegalCount | Errate: $errorCount",
+                            style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Bold
                         )
-                        Text(
-                            text = "Carte: $totalCards | Valide: $validCount | Non adatte: $illegalCount | Errate: $errorCount",
-                            style = MaterialTheme.typography.bodySmall
-                        )
 
-                        if (isFetchingCombos) {
+                        deckEvaluation?.let { eval ->
+                            Spacer(modifier = Modifier.height(6.dp))
+                            DeckEvaluationCard(evaluation = eval)
+                        }
+
+                        if (isResolvingMissingCards) {
                             Spacer(modifier = Modifier.height(6.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 CircularProgressIndicator(modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    "Ricerca combo infinite nel catalogo locale...",
+                                    "Ricerca nomi alternativi su Scryfall...",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        } else if (isFetchingCombos) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    "Ricerca combo e stima bracket...",
                                     style = MaterialTheme.typography.bodySmall
                                 )
                             }
@@ -1846,7 +2030,7 @@ private fun DecklistImportAndSaveDialog(
                             ) {
                                 Column(modifier = Modifier.padding(10.dp)) {
                                     Text(
-                                        text = "Combo infinite a 2 carte rilevate (${detectedCombos.size}):",
+                                        text = "Combo rilevate (${detectedCombos.size}):",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer
@@ -1873,7 +2057,7 @@ private fun DecklistImportAndSaveDialog(
                         } else {
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "Nessuna combo a 2 carte rilevata tra le carte della lista.",
+                                text = "Nessuna combo rilevata tra le carte della lista.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1893,7 +2077,7 @@ private fun DecklistImportAndSaveDialog(
                         TextButton(onClick = onDismiss) { Text("Annulla") }
                         Spacer(modifier = Modifier.width(8.dp))
                         Button(
-                            enabled = hasAnalyzed && parsedEntries.isNotEmpty() && !isFetchingCombos && !isFetchingMoxfield,
+                            enabled = hasAnalyzed && parsedEntries.isNotEmpty() && !isBusy,
                             onClick = {
                                 val finalTitle = deckName.trim().ifEmpty {
                                     parsedEntries.firstOrNull()?.cardName?.let { "Deck $it" } ?: "Nuovo Deck"
@@ -1902,8 +2086,6 @@ private fun DecklistImportAndSaveDialog(
                                     SavedDeck(
                                         id = UUID.randomUUID().toString(),
                                         name = finalTitle,
-                                        powerLevel = analyzedPower,
-                                        bracket = analyzedBracket,
                                         entries = parsedEntries
                                     )
                                 )
@@ -2167,12 +2349,17 @@ private fun CardArtworkDialog(
 }
 
 @Composable
-private fun SingleCardSearchPage(allCards: List<CardEntity>) {
+private fun SingleCardSearchPage(
+    allCards: List<CardEntity>,
+    onResolveMissingCard: suspend (String) -> CardEntity?
+) {
     val context = LocalContext.current
     var searchQuery by remember { mutableStateOf("") }
     var includeTwoCardCombos by remember { mutableStateOf(true) }
     var selectedCard by remember { mutableStateOf<CardEntity?>(null) }
     var allCombos by remember { mutableStateOf<List<CardCombo>>(emptyList()) }
+    var isSearchingScryfall by remember { mutableStateOf(false) }
+    var scryfallFallbackCard by remember { mutableStateOf<CardEntity?>(null) }
 
     LaunchedEffect(context) {
         allCombos = withContext(Dispatchers.IO) {
@@ -2196,12 +2383,30 @@ private fun SingleCardSearchPage(allCards: List<CardEntity>) {
         }
     }
 
-    val searchItems = remember(filteredCards, allCombos, includeTwoCardCombos) {
-        if (filteredCards.isEmpty()) {
+    LaunchedEffect(searchQuery, filteredCards) {
+        val q = searchQuery.trim()
+        scryfallFallbackCard = null
+        if (q.length >= 3 && filteredCards.isEmpty()) {
+            delay(450)
+            isSearchingScryfall = true
+            val found = onResolveMissingCard(q)
+            isSearchingScryfall = false
+            scryfallFallbackCard = found
+        } else {
+            isSearchingScryfall = false
+        }
+    }
+
+    val effectiveCards = remember(filteredCards, scryfallFallbackCard) {
+        if (filteredCards.isNotEmpty()) filteredCards else listOfNotNull(scryfallFallbackCard)
+    }
+
+    val searchItems = remember(effectiveCards, allCombos, includeTwoCardCombos) {
+        if (effectiveCards.isEmpty()) {
             emptyList()
         } else {
             val items = mutableListOf<SearchListItem>()
-            filteredCards.forEach { card ->
+            effectiveCards.forEach { card ->
                 items.add(SearchListItem.CardItem(card))
                 if (includeTwoCardCombos && allCombos.isNotEmpty()) {
                     val cardKeys = expandCardLookupVariants(card.name)
@@ -2255,7 +2460,7 @@ private fun SingleCardSearchPage(allCards: List<CardEntity>) {
             value = searchQuery,
             onValueChange = { searchQuery = it },
             label = { Text("Nome della carta") },
-            placeholder = { Text("Es. Thassa's Oracle") },
+            placeholder = { Text("Es. Thassa's Oracle o nome alternativo") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
@@ -2295,6 +2500,22 @@ private fun SingleCardSearchPage(allCards: List<CardEntity>) {
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+        } else if (isSearchingScryfall) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp))
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "Ricerca nome alternativo su Scryfall...",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
             }
         } else if (searchItems.isEmpty()) {
             Box(
@@ -2421,20 +2642,50 @@ private fun SingleCardSearchPage(allCards: List<CardEntity>) {
 @Composable
 private fun DeckDetailDialog(
     deck: SavedDeck,
+    onOnlineWorkerCombosUpdated: (Int) -> Unit,
     onDismiss: () -> Unit,
     onDelete: () -> Unit
 ) {
     val context = LocalContext.current
     val totalCards = deck.entries.sumOf { it.quantity }
     var detectedCombos by remember(deck.entries) { mutableStateOf<List<CardCombo>>(emptyList()) }
+    var spellbookEstimate by remember(deck.entries) { mutableStateOf<SpellbookBracketEstimate?>(null) }
     var isFetching by remember { mutableStateOf(false) }
     var inspectedEntry by remember { mutableStateOf<ParsedDeckEntry?>(null) }
 
     LaunchedEffect(deck.entries) {
         isFetching = true
         val cardNames = extractComboLookupCardNames(deck.entries)
-        detectedCombos = ComboCatalog.findTwoCardCombos(context, cardNames)
+        val localCombos = ComboCatalog.findTwoCardCombos(context, cardNames)
+        val onlineCombos = ComboCatalog.findOnlineCombosViaWorker(
+            cardNames = cardNames,
+            workerUrl = DataImporter.DEFAULT_WORKER_PROXY_URL
+        ).getOrDefault(emptyList())
+
+        onOnlineWorkerCombosUpdated(onlineCombos.size)
+
+        detectedCombos = (localCombos + onlineCombos).distinctBy { combo ->
+            combo.id.ifBlank { "${combo.card1.lowercase(Locale.ROOT)}|${combo.card2.lowercase(Locale.ROOT)}" }
+        }
+        spellbookEstimate = fetchSpellbookBracketEstimate(entries = deck.entries)
         isFetching = false
+    }
+
+    val deckEvaluation = remember(deck.entries, detectedCombos, spellbookEstimate, isFetching) {
+        if (isFetching) {
+            null
+        } else {
+            val gameChangerEntries = findGameChangersInEntries(deck.entries)
+            val gameChangerNames = gameChangerEntries
+                .map { it.matchedCard?.name ?: it.cardName }
+                .toSet()
+            evaluateDeck(
+                entries = deck.entries,
+                detectedCombos = detectedCombos,
+                gameChangerCardNames = gameChangerNames,
+                spellbookEstimate = spellbookEstimate
+            )
+        }
     }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -2452,13 +2703,14 @@ private fun DeckDetailDialog(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Power Level: ${deck.powerLevel}/10  •  Bracket: ${deck.bracket}",
-                    style = MaterialTheme.typography.titleSmall
-                )
-                Text(
                     text = "Carte totali: $totalCards",
                     style = MaterialTheme.typography.bodyMedium
                 )
+
+                deckEvaluation?.let { eval ->
+                    Spacer(modifier = Modifier.height(8.dp))
+                    DeckEvaluationCard(evaluation = eval)
+                }
 
                 if (isFetching) {
                     Spacer(modifier = Modifier.height(8.dp))
@@ -2472,7 +2724,7 @@ private fun DeckDetailDialog(
                     ) {
                         Column(modifier = Modifier.padding(8.dp)) {
                             Text(
-                                text = "Combo Infinite Rilevate (${detectedCombos.size}):",
+                                text = "Combo Rilevate (${detectedCombos.size}):",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold
                             )
@@ -2499,7 +2751,7 @@ private fun DeckDetailDialog(
                 } else {
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Nessuna combo a 2 carte rilevata in questo deck.",
+                        text = "Nessuna combo rilevata in questo deck.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -2514,7 +2766,7 @@ private fun DeckDetailDialog(
                 Spacer(modifier = Modifier.height(6.dp))
 
                 LazyColumn(
-                    modifier = Modifier.height(280.dp),
+                    modifier = Modifier.height(260.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     items(deck.entries) { entry ->
@@ -3164,7 +3416,9 @@ private fun PlayerTableCard(
 @Composable
 private fun SettingsPage(
     backgroundSettings: BackgroundSettings,
-    cardsCount: Int,
+    localScryfallCardsCount: Int,
+    onlineScryfallCardsCount: Int,
+    onlineWorkerCombosCount: Int,
     onUpdateBackground: (BackgroundSettings) -> Unit,
     onReloadLocalAssets: () -> Unit,
     onSyncDatabase: () -> Unit
@@ -3174,7 +3428,7 @@ private fun SettingsPage(
         mutableStateOf(backgroundSettings.scryfallUrl)
     }
     var showCreditsDialog by remember { mutableStateOf(false) }
-    var twoCardCombosCount by remember { mutableIntStateOf(0) }
+    var localTwoCardCombosCount by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(context) {
         val loadedCombos = withContext(Dispatchers.IO) {
@@ -3187,7 +3441,7 @@ private fun SettingsPage(
                 null
             }
         }
-        twoCardCombosCount = loadedCombos?.flatten()?.size ?: 0
+        localTwoCardCombosCount = loadedCombos?.flatten()?.size ?: 0
     }
 
     val appVersionName = remember(context) {
@@ -3343,9 +3597,20 @@ private fun SettingsPage(
                         fontWeight = FontWeight.Bold
                     )
                     Spacer(modifier = Modifier.height(6.dp))
-                    Text("Carte in cache locale: $cardsCount", style = MaterialTheme.typography.bodyMedium)
                     Text(
-                        text = "Combo a 2 carte nel registro locale: $twoCardCombosCount",
+                        text = "Carte dal database locale di Scryfall: $localScryfallCardsCount",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "Carte caricate online da Scryfall: $onlineScryfallCardsCount",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "Combo a 2 carte in locale da Scryfall: $localTwoCardCombosCount",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "Combo caricate online (Worker): $onlineWorkerCombosCount",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
@@ -3376,6 +3641,8 @@ private fun SettingsPage(
     if (showCreditsDialog) {
         DeveloperCreditsDialog(
             moxfieldProfileUrl = DEVELOPER_MOXFIELD_URL,
+            archidektProfileUrl = DEVELOPER_ARCHIDEKT_URL,
+            githubProfileUrl = DEVELOPER_GITHUB_URL,
             appVersionName = appVersionName,
             onDismiss = { showCreditsDialog = false }
         )
@@ -3385,10 +3652,21 @@ private fun SettingsPage(
 @Composable
 private fun DeveloperCreditsDialog(
     moxfieldProfileUrl: String,
+    archidektProfileUrl: String,
+    githubProfileUrl: String,
     appVersionName: String,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+
+    fun openExternalLink(targetUrl: String) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl))
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            // Nessun browser disponibile
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -3419,14 +3697,31 @@ private fun DeveloperCreditsDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary,
                     fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.clickable {
-                        try {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(moxfieldProfileUrl))
-                            context.startActivity(intent)
-                        } catch (_: Exception) {
-                            // Nessun browser disponibile
-                        }
-                    }
+                    modifier = Modifier.clickable { openExternalLink(moxfieldProfileUrl) }
+                )
+                Text(
+                    text = "Profilo Archidekt:",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = archidektProfileUrl,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable { openExternalLink(archidektProfileUrl) }
+                )
+                Text(
+                    text = "Profilo GitHub:",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = githubProfileUrl,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable { openExternalLink(githubProfileUrl) }
                 )
             }
         },
