@@ -255,6 +255,12 @@ private fun extractComboLookupCardNames(entries: List<ParsedDeckEntry>): Set<Str
         .toSet()
 }
 
+private fun isTwoCardCombo(combo: CardCombo): Boolean {
+    val c1 = combo.card1.trim()
+    val c2 = combo.card2.trim()
+    return c1.isNotEmpty() && c2.isNotEmpty()
+}
+
 enum class AppPage(val title: String, val navIndexLabel: String) {
     DECKS("Deck & Analisi", "1"),
     TABLE("Tavolo", "2"),
@@ -2972,6 +2978,30 @@ private fun SettingsPage(
         mutableStateOf(backgroundSettings.scryfallUrl)
     }
     var showCreditsDialog by remember { mutableStateOf(false) }
+    var twoCardCombosCount by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(context) {
+        val loadedCombos = withContext(Dispatchers.IO) {
+            try {
+                ComboCatalog.loadOrderedComboLists(
+                    context = context,
+                    forceReload = false
+                )
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+        twoCardCombosCount = loadedCombos.count(::isTwoCardCombo)
+    }
+
+    val appVersionName = remember(context) {
+        try {
+            val packageInfo = context.packageManager.getPackageInfo(context.packageName, 0)
+            packageInfo.versionName?.takeIf { it.isNotBlank() } ?: "1.9.0"
+        } catch (_: Exception) {
+            "1.9.0"
+        }
+    }
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -3119,7 +3149,11 @@ private fun SettingsPage(
                     Spacer(modifier = Modifier.height(6.dp))
                     Text("Carte in cache locale: $cardsCount", style = MaterialTheme.typography.bodyMedium)
                     Text(
-                        text = "Versione applicazione: 1.1.0",
+                        text = "Combo a 2 carte nel registro locale: $twoCardCombosCount",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "Versione applicazione: $appVersionName",
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -3146,6 +3180,7 @@ private fun SettingsPage(
     if (showCreditsDialog) {
         DeveloperCreditsDialog(
             moxfieldProfileUrl = DEVELOPER_MOXFIELD_URL,
+            appVersionName = appVersionName,
             onDismiss = { showCreditsDialog = false }
         )
     }
@@ -3154,6 +3189,7 @@ private fun SettingsPage(
 @Composable
 private fun DeveloperCreditsDialog(
     moxfieldProfileUrl: String,
+    appVersionName: String,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -3169,7 +3205,7 @@ private fun DeveloperCreditsDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Commander Toolbox v1.1.0",
+                    text = "Commander Toolbox v$appVersionName",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
