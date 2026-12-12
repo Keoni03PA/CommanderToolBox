@@ -7,6 +7,9 @@ import com.keoniacco.commandertoolbox.models.CardDao
 import com.keoniacco.commandertoolbox.models.CardEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.InputStreamReader
@@ -14,8 +17,18 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 class DataImporter(
-    private val cardDao: CardDao
+    private val cardDao: CardDao,
+    private val workerProxyUrl: String = DEFAULT_WORKER_PROXY_URL
 ) {
+    companion object {
+        const val DEFAULT_WORKER_PROXY_URL =
+            "https://commander-toolbox-decks.palumbo-g-manuel.workers.dev"
+        private const val SCRYFALL_BULK_INDEX_URL = "https://api.scryfall.com/bulk-data"
+        private const val LEGACY_STATIC_BULK_URL =
+            "https://data.scryfall.io/oracle-cards/oracle-cards-default.json"
+        private const val USER_AGENT = "CommanderToolbox/1.9.0"
+    }
+
     suspend fun importAllChunksFromAssets(
         context: Context,
         folderName: String = "cards_db",
@@ -52,35 +65,161 @@ class DataImporter(
     }
 
     suspend fun syncDatabaseFromUrl(
-        bulkUrl: String,
+        bulkUrl: String? = null,
         onProgress: (Float, String) -> Unit = { _, _ -> }
     ): Int = withContext(Dispatchers.IO) {
-        var connection: HttpURLConnection? = null
-        var importedCount = 0
+        onProgress(0.10f, "Recupero link bulk aggiornato da Scryfall...")
 
+        val resolvedSource = resolveScryfallBulkSource(
+            requestedUrl = bulkUrl,
+            onProgress = onProgress
+        )
+
+        var connection: HttpURLConnection? = null
         try {
-            onProgress(0.15f, "Connessione a Scryfall...")
-            connection = (URL(bulkUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15000
-                readTimeout = 60000
+            val targetUrl = resolvedSource.downloadUrl
+            onProgress(0.20f, "Connessione allo stream bulk Scryfall...")
+
+            connection = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 20000
+                readTimeout = 90000
                 instanceFollowRedirects = true
                 requestMethod = "GET"
-                setRequestProperty("User-Agent", "CommanderToolbox/1.0")
+                setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Accept", "application/json")
             }
 
             if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-                throw IllegalStateException("Errore HTTP ${connection.responseCode}")
+                throw IllegalStateException("Errore HTTP ${connection.responseCode} su bulk Scryfall")
             }
 
             onProgress(0.25f, "Importazione carte in corso...")
-            importedCount = parseStreamIntoDatabase(connection.inputStream, 0) { count ->
-                val estimatedProgress = (0.25f + (count / 35000f) * 0.65f).coerceIn(0.25f, 0.90f)
+            val importedCount = parseStreamIntoDatabase(connection.inputStream, 0) { count ->
+                val estimatedProgress = (0.25f + (count / 35000f) * 0.68f).coerceIn(0.25f, 0.93f)
                 onProgress(estimatedProgress, "Importate $count carte...")
             }
 
-            onProgress(0.95f, "Completato: $importedCount carte salvate")
+            onProgress(0.98f, "Completato: $importedCount carte salvate")
             importedCount
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private data class ResolvedBulkSource(
+        val downloadUrl: String
+    )
+
+    private fun resolveScryfallBulkSource(
+        requestedUrl: String?,
+        onProgress: (Float, String) -> Unit
+    ): ResolvedBulkSource {
+        val cleanRequested = requestedUrl?.trim().orEmpty()
+        val shouldResolveDynamic = cleanRequested.isEmpty() ||
+            cleanRequested.equals(LEGACY_STATIC_BULK_URL, ignoreCase = true) ||
+            cleanRequested.contains("bulk-data", ignoreCase = true)
+
+        if (!shouldResolveDynamic) {
+            return ResolvedBulkSource(downloadUrl = cleanRequested)
+        }
+
+        var lastError: Throwable? = null
+
+        // 1. Tentativo diretto sull'indice ufficiale /bulk-data di Scryfall
+        try {
+            val directUri = fetchOracleDownloadUriFromEndpoint(SCRYFALL_BULK_INDEX_URL)
+            if (!directUri.isNullOrBlank()) {
+                return ResolvedBulkSource(downloadUrl = directUri)
+            }
+            lastError = IllegalStateException("download_uri oracle_cards non trovato su Scryfall")
+        } catch (e: Exception) {
+            lastError = e
+        }
+
+        // 2. Fallback tramite Cloudflare Worker (provider=scryfall)
+        val cleanWorker = workerProxyUrl.trim().trimEnd('/')
+        if (cleanWorker.isNotEmpty()) {
+            onProgress(0.15f, "Risoluzione bulk Scryfall tramite Worker...")
+            val workerEndpoint = "$cleanWorker?provider=scryfall&type=oracle_cards"
+            try {
+                val workerUri = fetchOracleDownloadUriFromEndpoint(workerEndpoint)
+                if (!workerUri.isNullOrBlank()) {
+                    return ResolvedBulkSource(downloadUrl = workerUri)
+                }
+                lastError = IllegalStateException("downloadUri non valido restituito dal Worker")
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+
+        if (cleanRequested.isNotEmpty() && !cleanRequested.equals(LEGACY_STATIC_BULK_URL, ignoreCase = true)) {
+            return ResolvedBulkSource(downloadUrl = cleanRequested)
+        }
+
+        throw lastError ?: IllegalStateException("Impossibile risolvere l'URL bulk di Scryfall")
+    }
+
+    private fun fetchOracleDownloadUriFromEndpoint(endpointUrl: String): String? {
+        var connection: HttpURLConnection? = null
+        try {
+            connection = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15000
+                readTimeout = 25000
+                instanceFollowRedirects = true
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Accept", "application/json")
+            }
+
+            val code = connection.responseCode
+            val body = try {
+                connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } catch (_: Exception) {
+                connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            }
+
+            if (code != HttpURLConnection.HTTP_OK) {
+                val workerErr = try {
+                    JSONObject(body).optString("error").takeIf { it.isNotBlank() }
+                } catch (_: Exception) {
+                    null
+                }
+                throw IllegalStateException(workerErr ?: "HTTP $code da $endpointUrl")
+            }
+
+            val trimmed = body.trim()
+            if (trimmed.startsWith("{")) {
+                val root = JSONObject(trimmed)
+                val directDownloadUri = root.optString("downloadUri").trim()
+                    .ifEmpty { root.optString("download_uri").trim() }
+                if (directDownloadUri.isNotEmpty()) {
+                    return directDownloadUri
+                }
+
+                val dataArray: JSONArray? = root.optJSONArray("data")
+                if (dataArray != null) {
+                    var fallbackOracleUri: String? = null
+                    for (i in 0 until dataArray.length()) {
+                        val item = dataArray.optJSONObject(i) ?: continue
+                        val type = item.optString("type").trim()
+                        val uri = item.optString("download_uri").trim()
+                            .ifEmpty { item.optString("downloadUri").trim() }
+                        if (uri.isNotEmpty()) {
+                            if (type.equals("oracle_cards", ignoreCase = true)) {
+                                return uri
+                            }
+                            if (fallbackOracleUri == null && type.contains("oracle", ignoreCase = true)) {
+                                fallbackOracleUri = uri
+                            }
+                        }
+                    }
+                    if (!fallbackOracleUri.isNullOrBlank()) {
+                        return fallbackOracleUri
+                    }
+                }
+            }
+
+            return null
         } finally {
             connection?.disconnect()
         }
