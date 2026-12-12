@@ -244,21 +244,78 @@ private fun formatNetworkErrorMessage(throwable: Throwable): String {
     }
 }
 
-private fun extractComboLookupCardNames(entries: List<ParsedDeckEntry>): Set<String> {
-    return entries
-        .filter { it.status != EntryStatus.ERROR_CARD }
-        .mapNotNull { entry ->
-            val clean = entry.matchedCard?.name?.trim()?.takeIf { it.isNotBlank() }
-                ?: entry.cardName.trim().takeIf { it.isNotBlank() }
-            clean
-        }
-        .toSet()
+private fun normalizeCardNameForMatch(raw: String): String {
+    return raw
+        .replace("’", "'")
+        .replace("‘", "'")
+        .replace("`", "'")
+        .replace("´", "'")
+        .replace(Regex("""\s+"""), " ")
+        .trim()
+        .lowercase(Locale.ROOT)
 }
 
-private fun isTwoCardCombo(combo: CardCombo): Boolean {
-    val c1 = combo.card1.trim()
-    val c2 = combo.card2.trim()
-    return c1.isNotEmpty() && c2.isNotEmpty()
+private fun expandCardLookupVariants(rawName: String): Set<String> {
+    val clean = rawName.trim()
+    if (clean.isEmpty()) return emptySet()
+    val out = LinkedHashSet<String>(4)
+    out.add(clean)
+    val frontFace = clean.substringBefore(" // ").substringBefore("/").trim()
+    if (frontFace.isNotEmpty()) {
+        out.add(frontFace)
+    }
+    val normalized = clean
+        .replace("’", "'")
+        .replace("‘", "'")
+        .replace(Regex("""\s+"""), " ")
+        .trim()
+    if (normalized.isNotEmpty()) {
+        out.add(normalized)
+        val normFront = normalized.substringBefore(" // ").substringBefore("/").trim()
+        if (normFront.isNotEmpty()) {
+            out.add(normFront)
+        }
+    }
+    return out
+}
+
+private fun extractComboLookupCardNames(entries: List<ParsedDeckEntry>): Set<String> {
+    val result = LinkedHashSet<String>(entries.size * 2)
+    entries.forEach { entry ->
+        entry.matchedCard?.name?.trim()?.takeIf { it.isNotBlank() }?.let { matchedName ->
+            result.addAll(expandCardLookupVariants(matchedName))
+        }
+        entry.cardName.trim().takeIf { it.isNotBlank() }?.let { rawEntryName ->
+            result.addAll(expandCardLookupVariants(rawEntryName))
+        }
+    }
+    return result
+}
+
+private fun comboInvolvesCard(combo: CardCombo, cardName: String): Boolean {
+    val targetKeys = expandCardLookupVariants(cardName).map { normalizeCardNameForMatch(it) }.toSet()
+    if (targetKeys.isEmpty()) return false
+
+    val c1Keys = expandCardLookupVariants(combo.card1).map { normalizeCardNameForMatch(it) }.toSet()
+    val c2Keys = expandCardLookupVariants(combo.card2).map { normalizeCardNameForMatch(it) }.toSet()
+
+    return targetKeys.any { it in c1Keys || it in c2Keys }
+}
+
+private sealed interface SearchListItem {
+    val key: String
+
+    data class CardItem(val card: CardEntity) : SearchListItem {
+        override val key: String = "card_${card.id}_${card.name}"
+    }
+
+    data class ComboItem(
+        val anchorCard: CardEntity,
+        val combo: CardCombo,
+        val partnerCardName: String
+    ) : SearchListItem {
+        override val key: String = "combo_${anchorCard.id}_${combo.id}_${combo.card1}_${combo.card2}"
+    }
 }
 
 enum class AppPage(val title: String, val navIndexLabel: String) {
@@ -1813,6 +1870,13 @@ private fun DecklistImportAndSaveDialog(
                                     }
                                 }
                             }
+                        } else {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Nessuna combo a 2 carte rilevata tra le carte della lista.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
 
@@ -2104,16 +2168,73 @@ private fun CardArtworkDialog(
 
 @Composable
 private fun SingleCardSearchPage(allCards: List<CardEntity>) {
+    val context = LocalContext.current
     var searchQuery by remember { mutableStateOf("") }
+    var includeTwoCardCombos by remember { mutableStateOf(true) }
     var selectedCard by remember { mutableStateOf<CardEntity?>(null) }
+    var allCombos by remember { mutableStateOf<List<CardCombo>>(emptyList()) }
+
+    LaunchedEffect(context) {
+        allCombos = withContext(Dispatchers.IO) {
+            try {
+                ComboCatalog.loadAllCombos(context = context, forceReload = false)
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
 
     val filteredCards = remember(allCards, searchQuery) {
-        if (searchQuery.trim().length < 2) {
+        val cleanQuery = searchQuery.trim()
+        if (cleanQuery.length < 2) {
             emptyList()
         } else {
+            val normQuery = normalizeCardNameForMatch(cleanQuery)
             allCards.filter {
-                it.name.contains(searchQuery.trim(), ignoreCase = true)
-            }.take(30)
+                normalizeCardNameForMatch(it.name).contains(normQuery)
+            }.take(20)
+        }
+    }
+
+    val searchItems = remember(filteredCards, allCombos, includeTwoCardCombos) {
+        if (filteredCards.isEmpty()) {
+            emptyList()
+        } else {
+            val items = mutableListOf<SearchListItem>()
+            filteredCards.forEach { card ->
+                items.add(SearchListItem.CardItem(card))
+                if (includeTwoCardCombos && allCombos.isNotEmpty()) {
+                    val cardKeys = expandCardLookupVariants(card.name)
+                        .map { normalizeCardNameForMatch(it) }
+                        .toSet()
+                    val matchingCombos = allCombos.filter { combo ->
+                        comboInvolvesCard(combo, card.name)
+                    }.distinctBy { combo ->
+                        combo.id.ifBlank {
+                            "${normalizeCardNameForMatch(combo.card1)}|${normalizeCardNameForMatch(combo.card2)}"
+                        }
+                    }
+
+                    matchingCombos.forEach { combo ->
+                        val c1Norm = normalizeCardNameForMatch(combo.card1)
+                        val c2Norm = normalizeCardNameForMatch(combo.card2)
+                        val partner = when {
+                            c1Norm in cardKeys && c2Norm !in cardKeys -> combo.card2
+                            c2Norm in cardKeys && c1Norm !in cardKeys -> combo.card1
+                            c1Norm == c2Norm -> combo.card2
+                            else -> combo.card2
+                        }
+                        items.add(
+                            SearchListItem.ComboItem(
+                                anchorCard = card,
+                                combo = combo,
+                                partnerCardName = partner
+                            )
+                        )
+                    }
+                }
+            }
+            items
         }
     }
 
@@ -2123,23 +2244,44 @@ private fun SingleCardSearchPage(allCards: List<CardEntity>) {
             .padding(16.dp)
     ) {
         Text(
-            text = "Ricerca Carte",
+            text = "Ricerca Carte & Combo",
             style = MaterialTheme.typography.headlineSmall,
             color = Color.White,
             fontWeight = FontWeight.Bold
         )
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
         OutlinedTextField(
             value = searchQuery,
             onValueChange = { searchQuery = it },
             label = { Text("Nome della carta") },
-            placeholder = { Text("Digita almeno 2 caratteri...") },
+            placeholder = { Text("Es. Thassa's Oracle") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = includeTwoCardCombos,
+                onClick = { includeTwoCardCombos = !includeTwoCardCombos },
+                label = {
+                    Text(
+                        if (includeTwoCardCombos) {
+                            "Combo a 2 carte: Attive (${allCombos.size})"
+                        } else {
+                            "Combo a 2 carte: Disattivate"
+                        }
+                    )
+                }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
 
         if (searchQuery.trim().length < 2) {
             Box(
@@ -2149,12 +2291,12 @@ private fun SingleCardSearchPage(allCards: List<CardEntity>) {
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "Inserisci almeno 2 caratteri per cercare...",
+                    text = "Inserisci almeno 2 caratteri per cercare carta e combo collegate...",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-        } else if (filteredCards.isEmpty()) {
+        } else if (searchItems.isEmpty()) {
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -2172,48 +2314,95 @@ private fun SingleCardSearchPage(allCards: List<CardEntity>) {
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                items(filteredCards, key = { it.id }) { card ->
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { selectedCard = card }
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = card.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                if (card.typeLine.isNotBlank()) {
+                items(searchItems, key = { it.key }) { item ->
+                    when (item) {
+                        is SearchListItem.CardItem -> {
+                            val card = item.card
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { selectedCard = card }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = card.name,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        if (card.typeLine.isNotBlank()) {
+                                            Text(
+                                                text = card.typeLine,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        if (card.oracleText.isNotBlank()) {
+                                            Spacer(modifier = Modifier.height(4.dp))
+                                            Text(
+                                                text = card.oracleText,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        text = card.typeLine,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                if (card.oracleText.isNotBlank()) {
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = card.oracleText,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 3,
-                                        overflow = TextOverflow.Ellipsis
+                                        text = "Dettagli →",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary
                                     )
                                 }
                             }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Dettagli & Ruling →",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                        }
+
+                        is SearchListItem.ComboItem -> {
+                            val combo = item.combo
+                            Card(
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { selectedCard = item.anchorCard }
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                                ) {
+                                    Text(
+                                        text = "COMBO 2 CARTE: ${item.anchorCard.name} + ${item.partnerCardName}",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                    if (combo.name.isNotBlank()) {
+                                        Text(
+                                            text = combo.name,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                    if (combo.explanation.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            text = combo.explanation,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2307,6 +2496,13 @@ private fun DeckDetailDialog(
                             }
                         }
                     }
+                } else {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Nessuna combo a 2 carte rilevata in questo deck.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -2988,18 +3184,18 @@ private fun SettingsPage(
                     forceReload = false
                 )
             } catch (_: Exception) {
-                emptyList()
+                null
             }
         }
-        twoCardCombosCount = loadedCombos.count(::isTwoCardCombo)
+        twoCardCombosCount = loadedCombos?.flatten()?.size ?: 0
     }
 
     val appVersionName = remember(context) {
         try {
             val packageInfo = context.packageManager.getPackageInfo(context.packageName, 0)
-            packageInfo.versionName?.takeIf { it.isNotBlank() } ?: "1.9.0"
+            packageInfo.versionName?.takeIf { it.isNotBlank() } ?: "2.0.0"
         } catch (_: Exception) {
-            "1.9.0"
+            "2.0.0"
         }
     }
 
