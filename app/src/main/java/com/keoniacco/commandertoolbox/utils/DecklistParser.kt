@@ -268,7 +268,7 @@ fun parseDecklistText(rawText: String, allCards: List<CardEntity>): List<ParsedD
 suspend fun resolveEntriesWithScryfallAlternatives(
     entries: List<ParsedDeckEntry>,
     allCards: List<CardEntity>,
-    resolver: ScryfallAlternativeResolver = ::fetchScryfallAlternativeCard
+    resolver: ScryfallAlternativeResolver? = null
 ): List<ParsedDeckEntry> = withContext(Dispatchers.IO) {
     if (entries.isEmpty()) return@withContext entries
 
@@ -295,7 +295,11 @@ suspend fun resolveEntriesWithScryfallAlternatives(
         } else {
             var found: CardEntity? = null
             for (candidate in buildCandidateLookupNames(entry.cardName)) {
-                val remoteCandidate = resolver.resolveAlternativeCard(candidate)
+                val remoteCandidate = if (resolver != null) {
+                    resolver.resolveAlternativeCard(candidate)
+                } else {
+                    fetchScryfallAlternativeCard(candidate)
+                }
                 if (remoteCandidate != null) {
                     found = findMatchingCard(remoteCandidate.name, exactMap, frontFaceMap) ?: remoteCandidate
                     break
