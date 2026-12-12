@@ -88,6 +88,7 @@ import androidx.core.view.WindowInsetsCompat
 import com.keoniacco.commandertoolbox.combos.CardCombo
 import com.keoniacco.commandertoolbox.combos.ComboCatalog
 import com.keoniacco.commandertoolbox.data.AppDatabase
+import com.keoniacco.commandertoolbox.data.RulingsCatalog
 import com.keoniacco.commandertoolbox.models.CardEntity
 import com.keoniacco.commandertoolbox.models.sanitizeCardEntities
 import com.keoniacco.commandertoolbox.network.DataImporter
@@ -124,6 +125,8 @@ private const val INITIAL_COMMANDER_SCORE = 40
 private const val MAX_COMMANDER_DAMAGE = 21
 private const val MIN_PLAYERS = 2
 private const val MAX_PLAYERS = 10
+private const val DEVELOPER_MOXFIELD_URL =
+    "https://www.moxfield.com/users/KeoniAcco"
 
 private data class CardRulingItem(
     val source: String,
@@ -1825,6 +1828,7 @@ private fun CardEntityArtworkDialog(
     card: CardEntity,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     val imageUrl = card.imageUrl
     var rulings by remember(card.id) { mutableStateOf<List<CardRulingItem>>(emptyList()) }
     var isLoadingRulings by remember(card.id) { mutableStateOf(true) }
@@ -1833,11 +1837,31 @@ private fun CardEntityArtworkDialog(
     LaunchedEffect(card.id, card.name) {
         isLoadingRulings = true
         rulingsError = null
+
+        val offlineList = RulingsCatalog.getRulingsForCard(context, card.name)
+        if (offlineList != null && offlineList.isNotEmpty()) {
+            rulings = offlineList.map { item ->
+                CardRulingItem(
+                    source = item.source,
+                    publishedAt = item.publishedAt,
+                    comment = item.comment
+                )
+            }
+            isLoadingRulings = false
+            return@LaunchedEffect
+        }
+
         val result = fetchCardRulingsFromScryfall(card)
         isLoadingRulings = false
         result.fold(
             onSuccess = { loaded -> rulings = loaded },
-            onFailure = { err -> rulingsError = formatNetworkErrorMessage(err) }
+            onFailure = { err ->
+                if (offlineList != null) {
+                    rulings = emptyList()
+                } else {
+                    rulingsError = formatNetworkErrorMessage(err)
+                }
+            }
         )
     }
 
@@ -2898,6 +2922,7 @@ private fun PlayerTableCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SettingsPage(
     backgroundSettings: BackgroundSettings,
@@ -2910,6 +2935,7 @@ private fun SettingsPage(
     var urlDraft by remember(backgroundSettings.scryfallUrl) {
         mutableStateOf(backgroundSettings.scryfallUrl)
     }
+    var showCreditsDialog by remember { mutableStateOf(false) }
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -3056,7 +3082,17 @@ private fun SettingsPage(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text("Carte in cache locale: $cardsCount", style = MaterialTheme.typography.bodyMedium)
-                    Text("Versione applicazione: 1.0.0", style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        text = "Versione applicazione: 1.1.0",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .combinedClickable(
+                                onClick = {},
+                                onLongClick = { showCreditsDialog = true }
+                            )
+                            .padding(vertical = 4.dp)
+                    )
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = onReloadLocalAssets) {
@@ -3070,6 +3106,68 @@ private fun SettingsPage(
             }
         }
     }
+
+    if (showCreditsDialog) {
+        DeveloperCreditsDialog(
+            moxfieldProfileUrl = DEVELOPER_MOXFIELD_URL,
+            onDismiss = { showCreditsDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun DeveloperCreditsDialog(
+    moxfieldProfileUrl: String,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Crediti Sviluppatore",
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Commander Toolbox v1.1.0",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Creato e sviluppato da Keoniacco.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    text = "Profilo Moxfield:",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = moxfieldProfileUrl,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable {
+                        try {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(moxfieldProfileUrl))
+                            context.startActivity(intent)
+                        } catch (_: Exception) {
+                            // Nessun browser disponibile
+                        }
+                    }
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) {
+                Text("Chiudi")
+            }
+        }
+    )
 }
 
 @Composable
