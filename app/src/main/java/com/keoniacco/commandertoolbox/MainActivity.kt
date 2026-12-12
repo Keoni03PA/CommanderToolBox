@@ -244,6 +244,17 @@ private fun formatNetworkErrorMessage(throwable: Throwable): String {
     }
 }
 
+private fun extractComboLookupCardNames(entries: List<ParsedDeckEntry>): Set<String> {
+    return entries
+        .filter { it.status != EntryStatus.ERROR_CARD }
+        .mapNotNull { entry ->
+            val clean = entry.matchedCard?.name?.trim()?.takeIf { it.isNotBlank() }
+                ?: entry.cardName.trim().takeIf { it.isNotBlank() }
+            clean
+        }
+        .toSet()
+}
+
 enum class AppPage(val title: String, val navIndexLabel: String) {
     DECKS("Deck & Analisi", "1"),
     TABLE("Tavolo", "2"),
@@ -584,7 +595,7 @@ class MainActivity : ComponentActivity() {
 
                             syncProgress = 0.88f
                             syncStatusMessage = "Caricamento catalogo combo locali..."
-                            ComboCatalog.loadAllCombos(
+                            ComboCatalog.loadOrderedComboLists(
                                 context = this@MainActivity,
                                 forceReload = forceReimportAssets
                             )
@@ -1603,7 +1614,7 @@ private fun DecklistImportAndSaveDialog(
     LaunchedEffect(hasAnalyzed, parsedEntries) {
         if (hasAnalyzed && parsedEntries.isNotEmpty()) {
             isFetchingCombos = true
-            val cardNames = parsedEntries.map { it.cardName.trim() }.toSet()
+            val cardNames = extractComboLookupCardNames(parsedEntries)
             detectedCombos = ComboCatalog.findTwoCardCombos(context, cardNames)
             isFetchingCombos = false
         } else if (!hasAnalyzed) {
@@ -2226,7 +2237,7 @@ private fun DeckDetailDialog(
 
     LaunchedEffect(deck.entries) {
         isFetching = true
-        val cardNames = deck.entries.map { it.cardName.trim() }.toSet()
+        val cardNames = extractComboLookupCardNames(deck.entries)
         detectedCombos = ComboCatalog.findTwoCardCombos(context, cardNames)
         isFetching = false
     }
@@ -2306,6 +2317,7 @@ private fun DeckDetailDialog(
                 ) {
                     items(deck.entries) { entry ->
                         val card = entry.matchedCard
+                        val cardTypeLine = card?.typeLine.orEmpty()
                         val eur = card?.let { resolvePriceEur(it) } ?: "N/D"
                         val eurFoil = card?.let { resolvePriceEurFoil(it) } ?: "N/D"
                         val usd = card?.let { resolvePriceUsd(it) } ?: "N/D"
@@ -2334,9 +2346,9 @@ private fun DeckDetailDialog(
                                             style = MaterialTheme.typography.bodyMedium,
                                             fontWeight = FontWeight.Bold
                                         )
-                                        if (!card?.typeLine.isNullOrBlank()) {
+                                        if (cardTypeLine.isNotBlank()) {
                                             Text(
-                                                text = card.typeLine,
+                                                text = cardTypeLine,
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,

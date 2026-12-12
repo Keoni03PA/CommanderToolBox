@@ -45,7 +45,7 @@ object RulingsCatalog {
             cachedRulings?.let { return it }
 
             val rawJson = readFirstAvailableAsset(context) ?: return null
-            val parsed = parseRulingsJson(rawJson)
+            val parsed = parseRulingsJson(rawJson) ?: return null
             cachedRulings = parsed
             return parsed
         }
@@ -66,46 +66,50 @@ object RulingsCatalog {
         return null
     }
 
-    private fun parseRulingsJson(rawJson: String): Map<String, List<OfflineCardRuling>> {
-        val root = JSONObject(rawJson)
-        val result = HashMap<String, List<OfflineCardRuling>>(root.length())
-        val keys = root.keys()
+    private fun parseRulingsJson(rawJson: String): Map<String, List<OfflineCardRuling>>? {
+        return try {
+            val root = JSONObject(rawJson)
+            val result = HashMap<String, List<OfflineCardRuling>>(root.length())
+            val keys = root.keys()
 
-        while (keys.hasNext()) {
-            val rawKey = keys.next()
-            val normKey = rawKey.trim().lowercase(Locale.ROOT)
-            val arr: JSONArray = root.optJSONArray(rawKey) ?: continue
-            val list = ArrayList<OfflineCardRuling>(arr.length())
+            while (keys.hasNext()) {
+                val rawKey = keys.next()
+                val normKey = rawKey.trim().lowercase(Locale.ROOT)
+                val arr: JSONArray = root.optJSONArray(rawKey) ?: continue
+                val list = ArrayList<OfflineCardRuling>(arr.length())
 
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i) ?: continue
-                val comment = item.optString("c")
-                    .ifBlank { item.optString("comment") }
-                    .trim()
-                if (comment.isEmpty()) continue
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val comment = item.optString("c")
+                        .ifBlank { item.optString("comment") }
+                        .trim()
+                    if (comment.isEmpty()) continue
 
-                val source = item.optString("s")
-                    .ifBlank { item.optString("source") }
-                    .trim()
-                    .uppercase(Locale.ROOT)
-                val publishedAt = item.optString("d")
-                    .ifBlank { item.optString("published_at") }
-                    .trim()
+                    val source = item.optString("s")
+                        .ifBlank { item.optString("source") }
+                        .trim()
+                        .uppercase(Locale.ROOT)
+                    val publishedAt = item.optString("d")
+                        .ifBlank { item.optString("published_at") }
+                        .trim()
 
-                list.add(
-                    OfflineCardRuling(
-                        source = source,
-                        publishedAt = publishedAt,
-                        comment = comment
+                    list.add(
+                        OfflineCardRuling(
+                            source = source,
+                            publishedAt = publishedAt,
+                            comment = comment
+                        )
                     )
-                )
+                }
+
+                if (list.isNotEmpty()) {
+                    result[normKey] = list
+                }
             }
 
-            if (list.isNotEmpty()) {
-                result[normKey] = list
-            }
+            result
+        } catch (_: Exception) {
+            null
         }
-
-        return result
     }
 }

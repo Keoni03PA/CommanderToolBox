@@ -69,7 +69,7 @@ class MoxfieldDeckImporter : DeckImporter {
                     val root = JSONObject(rawJson)
                     val deckName = root.optString("name").takeIf { it.isNotBlank() }
 
-                    val lines = mutableListOf<String>()
+                    val quantitiesByCard = LinkedHashMap<String, Int>()
 
                     fun appendBoard(boardObj: JSONObject?) {
                         if (boardObj == null) return
@@ -82,21 +82,24 @@ class MoxfieldDeckImporter : DeckImporter {
                             val cardName = cardObj?.optString("name")?.takeIf { it.isNotBlank() }
                                 ?: entryObj.optString("cardName").takeIf { it.isNotBlank() }
                             if (!cardName.isNullOrBlank()) {
-                                lines.add("$qty $cardName")
+                                val cleanName = cardName.trim()
+                                quantitiesByCard[cleanName] = (quantitiesByCard[cleanName] ?: 0) + qty
                             }
                         }
                     }
-
-                    appendBoard(root.optJSONObject("commanders"))
-                    appendBoard(root.optJSONObject("companions"))
-                    appendBoard(root.optJSONObject("mainboard"))
 
                     val boardsObj = root.optJSONObject("boards")
                     if (boardsObj != null) {
                         appendBoard(boardsObj.optJSONObject("commanders"))
                         appendBoard(boardsObj.optJSONObject("companions"))
                         appendBoard(boardsObj.optJSONObject("mainboard"))
+                    } else {
+                        appendBoard(root.optJSONObject("commanders"))
+                        appendBoard(root.optJSONObject("companions"))
+                        appendBoard(root.optJSONObject("mainboard"))
                     }
+
+                    val lines = quantitiesByCard.map { (name, qty) -> "$qty $name" }
 
                     if (lines.isEmpty()) {
                         return@withContext Result.failure(
