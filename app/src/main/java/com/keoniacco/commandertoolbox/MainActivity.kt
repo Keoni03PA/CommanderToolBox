@@ -4,6 +4,7 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
+import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -36,6 +37,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.AlertDialog
@@ -80,12 +82,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import com.keoniacco.commandertoolbox.combos.CardCombo
 import com.keoniacco.commandertoolbox.combos.ComboCatalog
 import com.keoniacco.commandertoolbox.data.AppDatabase
 import com.keoniacco.commandertoolbox.models.CardEntity
 import com.keoniacco.commandertoolbox.models.sanitizeCardEntities
 import com.keoniacco.commandertoolbox.network.DataImporter
+import com.keoniacco.commandertoolbox.network.DeckImporterRegistry
 import com.keoniacco.commandertoolbox.utils.EntryStatus
 import com.keoniacco.commandertoolbox.utils.ParsedDeckEntry
 import com.keoniacco.commandertoolbox.utils.SavedDeck
@@ -97,10 +103,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.FileNotFoundException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
 import kotlin.random.Random
@@ -117,6 +125,89 @@ private const val MAX_COMMANDER_DAMAGE = 21
 private const val MIN_PLAYERS = 2
 private const val MAX_PLAYERS = 10
 
+private data class CardRulingItem(
+    val source: String,
+    val publishedAt: String,
+    val comment: String
+)
+
+private suspend fun fetchCardRulingsFromScryfall(card: CardEntity): Result<List<CardRulingItem>> =
+    withContext(Dispatchers.IO) {
+        val uuidRegex = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+        val endpoint = if (uuidRegex.matches(card.id.trim())) {
+            "https://api.scryfall.com/cards/${card.id.trim()}/rulings"
+        } else {
+            val encodedName = URLEncoder.encode(card.name.trim(), "UTF-8")
+            "https://api.scryfall.com/cards/named?exact=$encodedName"
+        }
+
+        var connection: HttpURLConnection? = null
+        try {
+            val rulingsUrl = if (endpoint.endsWith("/rulings")) {
+                endpoint
+            } else {
+                val cardConn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 12000
+                    readTimeout = 15000
+                    requestMethod = "GET"
+                    setRequestProperty("User-Agent", "CommanderToolbox/1.0")
+                    setRequestProperty("Accept", "application/json")
+                }
+                try {
+                    if (cardConn.responseCode != HttpURLConnection.HTTP_OK) {
+                        return@withContext Result.failure(
+                            IllegalStateException("HTTP ${cardConn.responseCode} su ricerca carta")
+                        )
+                    }
+                    val cardBody = cardConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val rulingsUri = JSONObject(cardBody).optString("rulings_uri")
+                    if (rulingsUri.isBlank()) {
+                        return@withContext Result.success(emptyList())
+                    }
+                    rulingsUri
+                } finally {
+                    cardConn.disconnect()
+                }
+            }
+
+            connection = (URL(rulingsUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 12000
+                readTimeout = 15000
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "CommanderToolbox/1.0")
+                setRequestProperty("Accept", "application/json")
+            }
+
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
+                return@withContext Result.failure(
+                    IllegalStateException("HTTP ${connection.responseCode} su ruling")
+                )
+            }
+
+            val rawBody = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val dataArray: JSONArray = JSONObject(rawBody).optJSONArray("data") ?: JSONArray()
+            val items = mutableListOf<CardRulingItem>()
+            for (i in 0 until dataArray.length()) {
+                val obj = dataArray.optJSONObject(i) ?: continue
+                val comment = obj.optString("comment").trim()
+                if (comment.isNotEmpty()) {
+                    items.add(
+                        CardRulingItem(
+                            source = obj.optString("source").trim().uppercase(Locale.ROOT),
+                            publishedAt = obj.optString("published_at").trim(),
+                            comment = comment
+                        )
+                    )
+                }
+            }
+            Result.success(items)
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
 private fun buildExplicitAssetChunkPaths(
     folderName: String = LOCAL_ASSETS_FOLDER,
     count: Int = TOTAL_ASSET_CHUNKS
@@ -131,93 +222,24 @@ private fun formatNetworkErrorMessage(throwable: Throwable): String {
     var current: Throwable? = throwable
     while (current != null) {
         if (current is SecurityException) {
-            return "Security Exception: ${current.localizedMessage ?: "permesso di rete negato"}"
+            return "Errore di connessione: SecurityException (${current.localizedMessage ?: "permesso di rete negato"})"
         }
         current = current.cause
     }
-    val detail = throwable.localizedMessage?.takeIf { it.isNotBlank() } ?: throwable.javaClass.simpleName
-    return "Errore di connessione: $detail"
-}
 
-private fun extractMoxfieldDeckId(input: String): String? {
-    val trimmed = input.trim()
-    if (trimmed.isEmpty()) return null
-    val regex = Regex("""moxfield\.com/decks/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
-    val match = regex.find(trimmed)
-    if (match != null) return match.groupValues[1]
-    if (!trimmed.contains("/") && !trimmed.contains(" ") && !trimmed.contains("\n") && trimmed.matches(Regex("""[A-Za-z0-9_-]{6,}"""))) {
-        return trimmed
+    val rawMsg = throwable.localizedMessage?.takeIf { it.isNotBlank() }.orEmpty()
+    val combined = "${throwable.javaClass.simpleName}: $rawMsg".trim().removeSuffix(":")
+    val httpCode = Regex("""\bHTTP\s+(\d{3})\b""", RegexOption.IGNORE_CASE)
+        .find(combined)?.groupValues?.get(1)
+        ?: Regex("""\b([45]\d{2})\b""").find(rawMsg)?.groupValues?.get(1)
+
+    return when {
+        httpCode != null && rawMsg.isNotBlank() -> "Errore di connessione: HTTP $httpCode ($rawMsg)"
+        httpCode != null -> "Errore di connessione: HTTP $httpCode"
+        combined.isNotBlank() -> "Errore di connessione: $combined"
+        else -> "Errore di connessione: sconosciuto"
     }
-    return null
 }
-
-private suspend fun fetchMoxfieldDecklistText(deckIdOrUrl: String): Result<Pair<String?, String>> =
-    withContext(Dispatchers.IO) {
-        val deckId = extractMoxfieldDeckId(deckIdOrUrl)
-            ?: return@withContext Result.failure(IllegalArgumentException("Link o ID Moxfield non valido"))
-
-        var connection: HttpURLConnection? = null
-        try {
-            val apiUrl = "https://api2.moxfield.com/v3/decks/all/$deckId"
-            connection = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15000
-                readTimeout = 20000
-                instanceFollowRedirects = true
-                requestMethod = "GET"
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Android) CommanderToolbox/1.0")
-                setRequestProperty("Accept", "application/json")
-            }
-
-            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-                return@withContext Result.failure(
-                    IllegalStateException("Errore HTTP ${connection.responseCode} da Moxfield")
-                )
-            }
-
-            val rawJson = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val root = JSONObject(rawJson)
-            val deckName = root.optString("name").takeIf { it.isNotBlank() }
-
-            val lines = mutableListOf<String>()
-
-            fun appendBoard(boardObj: JSONObject?) {
-                if (boardObj == null) return
-                val keys = boardObj.keys()
-                while (keys.hasNext()) {
-                    val key = keys.next()
-                    val entryObj = boardObj.optJSONObject(key) ?: continue
-                    val qty = entryObj.optInt("quantity", 1).coerceAtLeast(1)
-                    val cardObj = entryObj.optJSONObject("card")
-                    val cardName = cardObj?.optString("name")?.takeIf { it.isNotBlank() }
-                        ?: entryObj.optString("cardName").takeIf { it.isNotBlank() }
-                    if (!cardName.isNullOrBlank()) {
-                        lines.add("$qty $cardName")
-                    }
-                }
-            }
-
-            appendBoard(root.optJSONObject("commanders"))
-            appendBoard(root.optJSONObject("companions"))
-            appendBoard(root.optJSONObject("mainboard"))
-
-            val boardsObj = root.optJSONObject("boards")
-            if (boardsObj != null) {
-                appendBoard(boardsObj.optJSONObject("commanders"))
-                appendBoard(boardsObj.optJSONObject("companions"))
-                appendBoard(boardsObj.optJSONObject("mainboard"))
-            }
-
-            if (lines.isEmpty()) {
-                return@withContext Result.failure(IllegalStateException("Nessuna carta trovata nel deck Moxfield"))
-            }
-
-            Result.success(deckName to lines.joinToString("\n"))
-        } catch (e: Exception) {
-            Result.failure(e)
-        } finally {
-            connection?.disconnect()
-        }
-    }
 
 enum class AppPage(val title: String, val navIndexLabel: String) {
     DECKS("Deck & Analisi", "1"),
@@ -463,6 +485,16 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val rootView = findViewById<View>(android.R.id.content)
+        ViewCompat.setOnApplyWindowInsetsListener(rootView) { view, windowInsets ->
+            val bars = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            windowInsets
+        }
+
         val database = AppDatabase.getDatabase(this)
         val cardDao = database.cardDao()
         val importer = DataImporter(cardDao)
@@ -558,10 +590,10 @@ class MainActivity : ComponentActivity() {
                             val cards = reloadCardsFromDb()
                             syncProgress = 1.0f
                             syncStatusMessage = "Database pronto (${cards.size} carte)"
-                        } catch (_: Exception) {
+                        } catch (e: Exception) {
                             reloadCardsFromDb()
                             syncProgress = 1.0f
-                            syncStatusMessage = "Caricamento completato con avvisi"
+                            syncStatusMessage = formatNetworkErrorMessage(e)
                         }
 
                         delay(300)
@@ -1600,7 +1632,7 @@ private fun DecklistImportAndSaveDialog(
                             moxfieldUrlInput = it
                             moxfieldError = null
                         },
-                        label = { Text("Link Moxfield") },
+                        label = { Text("Link Deck (Moxfield / Archidekt / TappedOut)") },
                         placeholder = { Text("https://moxfield.com/decks/...") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -1612,15 +1644,15 @@ private fun DecklistImportAndSaveDialog(
                             isFetchingMoxfield = true
                             moxfieldError = null
                             coroutineScope.launch {
-                                val result = fetchMoxfieldDecklistText(moxfieldUrlInput)
+                                val result = DeckImporterRegistry.importFromUrl(moxfieldUrlInput)
                                 isFetchingMoxfield = false
                                 result.fold(
-                                    onSuccess = { (fetchedName, fetchedList) ->
-                                        if (deckName.isBlank() && !fetchedName.isNullOrBlank()) {
-                                            deckName = fetchedName
+                                    onSuccess = { imported ->
+                                        if (deckName.isBlank() && !imported.deckName.isNullOrBlank()) {
+                                            deckName = imported.deckName
                                         }
-                                        decklistInput = fetchedList
-                                        runAnalysis(fetchedList)
+                                        decklistInput = imported.decklistText
+                                        runAnalysis(imported.decklistText)
                                     },
                                     onFailure = { err ->
                                         moxfieldError = formatNetworkErrorMessage(err)
@@ -1636,9 +1668,9 @@ private fun DecklistImportAndSaveDialog(
                                 color = MaterialTheme.colorScheme.onPrimary
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Importando da Moxfield...")
+                            Text("Importando deck...")
                         } else {
-                            Text("Importa da Link Moxfield")
+                            Text("Importa da Link")
                         }
                     }
 
@@ -1794,6 +1826,20 @@ private fun CardEntityArtworkDialog(
     onDismiss: () -> Unit
 ) {
     val imageUrl = card.imageUrl
+    var rulings by remember(card.id) { mutableStateOf<List<CardRulingItem>>(emptyList()) }
+    var isLoadingRulings by remember(card.id) { mutableStateOf(true) }
+    var rulingsError by remember(card.id) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(card.id, card.name) {
+        isLoadingRulings = true
+        rulingsError = null
+        val result = fetchCardRulingsFromScryfall(card)
+        isLoadingRulings = false
+        result.fold(
+            onSuccess = { loaded -> rulings = loaded },
+            onFailure = { err -> rulingsError = formatNetworkErrorMessage(err) }
+        )
+    }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -1804,7 +1850,9 @@ private fun CardEntityArtworkDialog(
                 .padding(12.dp)
         ) {
             Column(
-                modifier = Modifier.padding(16.dp),
+                modifier = Modifier
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
@@ -1829,7 +1877,7 @@ private fun CardEntityArtworkDialog(
                         contentDescription = card.name,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 280.dp, max = 460.dp)
+                            .heightIn(min = 220.dp, max = 380.dp)
                             .clip(RoundedCornerShape(12.dp)),
                         contentScale = ContentScale.Fit
                     )
@@ -1840,7 +1888,7 @@ private fun CardEntityArtworkDialog(
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(200.dp)
+                            .height(160.dp)
                     ) {
                         Box(
                             modifier = Modifier.fillMaxSize(),
@@ -1860,6 +1908,94 @@ private fun CardEntityArtworkDialog(
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.SemiBold
                 )
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text(
+                            text = "Descrizione (Oracle Text)",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = card.oracleText.ifBlank { "Descrizione non disponibile." },
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text(
+                            text = "Ruling Ufficiali",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        when {
+                            isLoadingRulings -> {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "Caricamento ruling...",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            }
+
+                            rulingsError != null -> {
+                                Text(
+                                    text = rulingsError ?: "",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFFD32F2F)
+                                )
+                            }
+
+                            rulings.isEmpty() -> {
+                                Text(
+                                    text = "Nessun ruling ufficiale presente per questa carta.",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+
+                            else -> {
+                                rulings.forEach { ruling ->
+                                    val meta = listOfNotNull(
+                                        ruling.publishedAt.takeIf { it.isNotBlank() },
+                                        ruling.source.takeIf { it.isNotBlank() }
+                                    ).joinToString(" • ")
+                                    if (meta.isNotBlank()) {
+                                        Text(
+                                            text = meta,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                    Text(
+                                        text = ruling.comment,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                }
+                            }
+                        }
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(14.dp))
                 Button(
@@ -2000,14 +2136,26 @@ private fun SingleCardSearchPage(allCards: List<CardEntity>) {
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold
                                 )
-                                Text(
-                                    text = card.typeLine,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                if (card.typeLine.isNotBlank()) {
+                                    Text(
+                                        text = card.typeLine,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (card.oracleText.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = card.oracleText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
+                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Dettagli & Prezzi →",
+                                text = "Dettagli & Ruling →",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -2140,7 +2288,7 @@ private fun DeckDetailDialog(
                                         )
                                         if (!card?.typeLine.isNullOrBlank()) {
                                             Text(
-                                                text = card!!.typeLine,
+                                                text = card.typeLine,
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
