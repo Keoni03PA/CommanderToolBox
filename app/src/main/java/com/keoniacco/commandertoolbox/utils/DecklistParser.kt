@@ -1,6 +1,7 @@
 package com.keoniacco.commandertoolbox.utils
 
 import com.keoniacco.commandertoolbox.models.CardEntity
+import com.keoniacco.commandertoolbox.models.sanitizeCardPrice
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -34,23 +35,62 @@ fun interface ScryfallAlternativeResolver {
 }
 
 val defaultGameChangerCardNames: Set<String> = setOf(
-    "ancient tomb",
-    "chrome mox",
-    "cyclonic rift",
-    "demonic tutor",
-    "drannith magistrate",
-    "fierce guardianship",
-    "force of will",
-    "gaea's cradle",
-    "grim monolith",
-    "jeska's will",
-    "mana drain",
-    "mox diamond",
-    "rhystic study",
-    "smothering tithe",
-    "the one ring",
-    "vampiric tutor"
+    "Ad Nauseam",
+    "Ancient Tomb",
+    "Aura Shards",
+    "Biorhythm",
+    "Bolas's Citadel",
+    "Braids, Cabal Minion",
+    "Chrome Mox",
+    "Coalition Victory",
+    "Consecrated Sphinx",
+    "Crop Rotation",
+    "Cyclonic Rift",
+    "Demonic Tutor",
+    "Drannith Magistrate",
+    "Enlightened Tutor",
+    "Farewell",
+    "Field of the Dead",
+    "Fierce Guardianship",
+    "Force of Will",
+    "Gaea's Cradle",
+    "Gamble",
+    "Gifts Ungiven",
+    "Glacial Chasm",
+    "Grand Arbiter Augustin IV",
+    "Grim Monolith",
+    "Humility",
+    "Imperial Seal",
+    "Intuition",
+    "Jeska's Will",
+    "Lion's Eye Diamond",
+    "Mana Vault",
+    "Mishra's Workshop",
+    "Mox Diamond",
+    "Mystical Tutor",
+    "Narset, Parter of Veils",
+    "Natural Order",
+    "Necropotence",
+    "Notion Thief",
+    "Opposition Agent",
+    "Orcish Bowmasters",
+    "Panoptic Mirror",
+    "Rhystic Study",
+    "Seedborn Muse",
+    "Serra's Sanctum",
+    "Smothering Tithe",
+    "Survival of the Fittest",
+    "Teferi's Protection",
+    "Tergrid, God of Fright // Tergrid's Lantern",
+    "Thassa's Oracle",
+    "The One Ring",
+    "The Tabernacle at Pendrell Vale",
+    "Underworld Breach",
+    "Vampiric Tutor",
+    "Worldly Tutor"
 )
+
+private const val SCRYFALL_USER_AGENT = "CommanderToolbox/2.0.0"
 
 private val ignoredHeaderLines = setOf(
     "deck",
@@ -60,7 +100,13 @@ private val ignoredHeaderLines = setOf(
 )
 
 private val quantityLineRegex = Regex("""^(\d+)x?\s+(.+)$""", RegexOption.IGNORE_CASE)
+private val commanderPrefixRegex = Regex("""^commander:\s*""", RegexOption.IGNORE_CASE)
 private val multiSpaceRegex = Regex("""\s+""")
+
+private data class CardLookupMaps(
+    val exactMap: Map<String, CardEntity>,
+    val frontFaceMap: Map<String, CardEntity>
+)
 
 private fun normalizeCardKey(name: String): String {
     return name
@@ -71,6 +117,19 @@ private fun normalizeCardKey(name: String): String {
         .trim()
         .replace(multiSpaceRegex, " ")
         .lowercase(Locale.ROOT)
+}
+
+private fun buildCardLookupMaps(allCards: List<CardEntity>): CardLookupMaps {
+    val exactMap = allCards.associateBy { normalizeCardKey(it.name) }
+    val frontFaceMap = buildMap {
+        allCards.forEach { card ->
+            val frontName = card.name.substringBefore(" // ").trim()
+            if (frontName.isNotEmpty()) {
+                putIfAbsent(normalizeCardKey(frontName), card)
+            }
+        }
+    }
+    return CardLookupMaps(exactMap = exactMap, frontFaceMap = frontFaceMap)
 }
 
 fun isGameChangerCardName(
@@ -102,36 +161,31 @@ private fun buildCandidateLookupNames(rawCardName: String): List<String> {
     val clean = rawCardName.trim().replace(multiSpaceRegex, " ")
     if (clean.isEmpty()) return emptyList()
 
-    val candidates = LinkedHashSet<String>(6)
-    candidates.add(clean)
-
-    val frontDoubleSlash = clean.substringBefore(" // ").trim()
-    if (frontDoubleSlash.isNotEmpty()) candidates.add(frontDoubleSlash)
-
-    val frontSingleSlash = clean.substringBefore("/").trim()
-    if (frontSingleSlash.isNotEmpty()) candidates.add(frontSingleSlash)
-
     val straightApostrophe = clean
         .replace("’", "'")
         .replace("‘", "'")
         .replace("`", "'")
         .replace("´", "'")
-    candidates.add(straightApostrophe)
 
-    val straightFront = straightApostrophe.substringBefore(" // ").substringBefore("/").trim()
-    if (straightFront.isNotEmpty()) candidates.add(straightFront)
+    val candidates = LinkedHashSet<String>(6)
+    listOf(
+        clean,
+        clean.substringBefore(" // ").trim(),
+        clean.substringBefore("/").trim(),
+        straightApostrophe,
+        straightApostrophe.substringBefore(" // ").substringBefore("/").trim()
+    ).filter { it.isNotEmpty() }.forEach(candidates::add)
 
     return candidates.toList()
 }
 
 private fun findMatchingCard(
     rawCardName: String,
-    exactMap: Map<String, CardEntity>,
-    frontFaceMap: Map<String, CardEntity>
+    maps: CardLookupMaps
 ): CardEntity? {
     for (candidate in buildCandidateLookupNames(rawCardName)) {
         val key = normalizeCardKey(candidate)
-        val direct = exactMap[key] ?: frontFaceMap[key]
+        val direct = maps.exactMap[key] ?: maps.frontFaceMap[key]
         if (direct != null) return direct
     }
     return null
@@ -183,16 +237,7 @@ private fun classifyMatchedCard(
 }
 
 fun parseDecklistText(rawText: String, allCards: List<CardEntity>): List<ParsedDeckEntry> {
-    val exactMap = allCards.associateBy { normalizeCardKey(it.name) }
-    val frontFaceMap = buildMap {
-        allCards.forEach { card ->
-            val frontName = card.name.substringBefore(" // ").trim()
-            if (frontName.isNotEmpty()) {
-                putIfAbsent(normalizeCardKey(frontName), card)
-            }
-        }
-    }
-
+    val maps = buildCardLookupMaps(allCards)
     val results = ArrayList<ParsedDeckEntry>()
 
     rawText.lineSequence().forEach { rawLine ->
@@ -206,7 +251,7 @@ fun parseDecklistText(rawText: String, allCards: List<CardEntity>): List<ParsedD
         }
 
         try {
-            val withoutPrefix = line.replace(Regex("""^commander:\s*""", RegexOption.IGNORE_CASE), "")
+            val withoutPrefix = line.replace(commanderPrefixRegex, "")
             val match = quantityLineRegex.find(withoutPrefix)
             val quantity = match?.groupValues?.get(1)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
             val cardName = (match?.groupValues?.get(2) ?: withoutPrefix)
@@ -228,7 +273,7 @@ fun parseDecklistText(rawText: String, allCards: List<CardEntity>): List<ParsedD
                 return@forEach
             }
 
-            val matched = findMatchingCard(cardName, exactMap, frontFaceMap)
+            val matched = findMatchingCard(cardName, maps)
             if (matched == null) {
                 results.add(
                     ParsedDeckEntry(
@@ -272,16 +317,7 @@ suspend fun resolveEntriesWithScryfallAlternatives(
 ): List<ParsedDeckEntry> = withContext(Dispatchers.IO) {
     if (entries.isEmpty()) return@withContext entries
 
-    val exactMap = allCards.associateBy { normalizeCardKey(it.name) }
-    val frontFaceMap = buildMap {
-        allCards.forEach { card ->
-            val frontName = card.name.substringBefore(" // ").trim()
-            if (frontName.isNotEmpty()) {
-                putIfAbsent(normalizeCardKey(frontName), card)
-            }
-        }
-    }
-
+    val maps = buildCardLookupMaps(allCards)
     val cache = HashMap<String, CardEntity?>()
 
     entries.map { entry ->
@@ -295,13 +331,10 @@ suspend fun resolveEntriesWithScryfallAlternatives(
         } else {
             var found: CardEntity? = null
             for (candidate in buildCandidateLookupNames(entry.cardName)) {
-                val remoteCandidate = if (resolver != null) {
-                    resolver.resolveAlternativeCard(candidate)
-                } else {
-                    fetchScryfallAlternativeCard(candidate)
-                }
+                val remoteCandidate = resolver?.resolveAlternativeCard(candidate)
+                    ?: fetchScryfallAlternativeCard(candidate)
                 if (remoteCandidate != null) {
-                    found = findMatchingCard(remoteCandidate.name, exactMap, frontFaceMap) ?: remoteCandidate
+                    found = findMatchingCard(remoteCandidate.name, maps) ?: remoteCandidate
                     break
                 }
             }
@@ -327,18 +360,18 @@ suspend fun fetchScryfallAlternativeCard(rawCardName: String): CardEntity? =
         val clean = rawCardName.trim().replace(multiSpaceRegex, " ")
         if (clean.length < 2) return@withContext null
 
-        val userAgent = "CommanderToolbox/2.0.0"
         val variants = buildCandidateLookupNames(clean)
 
         for (variant in variants) {
-            val encoded = URLEncoder.encode(variant, "UTF-8")
+            val encodedFuzzy = URLEncoder.encode(variant, "UTF-8")
+            val encodedSearch = URLEncoder.encode("!\"$variant\"", "UTF-8")
             val endpoints = listOf(
-                "https://api.scryfall.com/cards/named?fuzzy=$encoded",
-                "https://api.scryfall.com/cards/search?q=${URLEncoder.encode(variant, "UTF-8")}&include_extras=true"
+                "https://api.scryfall.com/cards/named?fuzzy=$encodedFuzzy",
+                "https://api.scryfall.com/cards/search?q=$encodedSearch&include_extras=true"
             )
 
             for (endpoint in endpoints) {
-                val parsed = fetchCardEntityFromScryfallUrl(endpoint, userAgent, variant)
+                val parsed = fetchCardEntityFromScryfallUrl(endpoint, variant)
                 if (parsed != null) return@withContext parsed
             }
         }
@@ -348,7 +381,6 @@ suspend fun fetchScryfallAlternativeCard(rawCardName: String): CardEntity? =
 
 private fun fetchCardEntityFromScryfallUrl(
     endpoint: String,
-    userAgent: String,
     fallbackKey: String
 ): CardEntity? {
     var connection: HttpURLConnection? = null
@@ -358,7 +390,7 @@ private fun fetchCardEntityFromScryfallUrl(
             readTimeout = 15000
             instanceFollowRedirects = true
             requestMethod = "GET"
-            setRequestProperty("User-Agent", userAgent)
+            setRequestProperty("User-Agent", SCRYFALL_USER_AGENT)
             setRequestProperty("Accept", "application/json")
         }
 
@@ -391,18 +423,18 @@ private fun pickBestScryfallMatch(listObj: JSONObject, queryName: String): JSONO
     val targetKey = normalizeCardKey(queryName)
     for (i in 0 until data.length()) {
         val item = data.optJSONObject(i) ?: continue
-        val namesToCheck = mutableListOf(
-            item.optString("name"),
-            item.optString("printed_name"),
-            item.optString("flavor_name")
-        )
-        val faces = item.optJSONArray("card_faces")
-        if (faces != null) {
-            for (f in 0 until faces.length()) {
-                val face = faces.optJSONObject(f) ?: continue
-                namesToCheck.add(face.optString("name"))
-                namesToCheck.add(face.optString("printed_name"))
-                namesToCheck.add(face.optString("flavor_name"))
+        val namesToCheck = buildList {
+            add(item.optString("name"))
+            add(item.optString("printed_name"))
+            add(item.optString("flavor_name"))
+            val faces = item.optJSONArray("card_faces")
+            if (faces != null) {
+                for (f in 0 until faces.length()) {
+                    val face = faces.optJSONObject(f) ?: continue
+                    add(face.optString("name"))
+                    add(face.optString("printed_name"))
+                    add(face.optString("flavor_name"))
+                }
             }
         }
         if (namesToCheck.any { it.isNotBlank() && normalizeCardKey(it) == targetKey }) {
@@ -411,6 +443,13 @@ private fun pickBestScryfallMatch(listObj: JSONObject, queryName: String): JSONO
     }
 
     return data.optJSONObject(0)
+}
+
+private fun JSONObject.extractBestScryfallImageUrl(): String {
+    val uris = optJSONObject("image_uris") ?: return ""
+    return uris.optString("normal")
+        .ifEmpty { uris.optString("large") }
+        .ifEmpty { uris.optString("border_crop") }
 }
 
 private fun mapScryfallJsonToCardEntity(obj: JSONObject, fallbackIndex: Int): CardEntity? {
@@ -422,12 +461,7 @@ private fun mapScryfallJsonToCardEntity(obj: JSONObject, fallbackIndex: Int): Ca
     var oracleText = obj.optString("oracle_text").trim()
     val cmc = obj.optDouble("cmc", 0.0).let { if (it.isNaN() || it.isInfinite()) 0.0 else it }
 
-    var imageUrl = obj.optJSONObject("image_uris")?.let { uris ->
-        uris.optString("normal").ifEmpty {
-            uris.optString("large").ifEmpty { uris.optString("border_crop") }
-        }
-    }.orEmpty()
-
+    var imageUrl = obj.extractBestScryfallImageUrl()
     val faces = obj.optJSONArray("card_faces")
     if (faces != null && faces.length() > 0) {
         val faceTexts = mutableListOf<String>()
@@ -436,11 +470,7 @@ private fun mapScryfallJsonToCardEntity(obj: JSONObject, fallbackIndex: Int): Ca
             val fText = face.optString("oracle_text").trim()
             if (fText.isNotEmpty()) faceTexts.add(fText)
             if (i == 0 && imageUrl.isEmpty()) {
-                imageUrl = face.optJSONObject("image_uris")?.let { uris ->
-                    uris.optString("normal").ifEmpty {
-                        uris.optString("large").ifEmpty { uris.optString("border_crop") }
-                    }
-                }.orEmpty()
+                imageUrl = face.extractBestScryfallImageUrl()
             }
         }
         if (oracleText.isEmpty() && faceTexts.isNotEmpty()) {
@@ -452,10 +482,10 @@ private fun mapScryfallJsonToCardEntity(obj: JSONObject, fallbackIndex: Int): Ca
     val legalCommander = commanderStatus == "legal" || commanderStatus == "restricted"
 
     val prices = obj.optJSONObject("prices")
-    val priceEur = sanitizeScryfallPrice(prices?.optString("eur").orEmpty())
-    val priceEurFoil = sanitizeScryfallPrice(prices?.optString("eur_foil").orEmpty())
-    val priceUsd = sanitizeScryfallPrice(prices?.optString("usd").orEmpty())
-    val priceUsdFoil = sanitizeScryfallPrice(prices?.optString("usd_foil").orEmpty())
+    val priceEur = sanitizeCardPrice(prices?.optString("eur").orEmpty())
+    val priceEurFoil = sanitizeCardPrice(prices?.optString("eur_foil").orEmpty())
+    val priceUsd = sanitizeCardPrice(prices?.optString("usd").orEmpty())
+    val priceUsdFoil = sanitizeCardPrice(prices?.optString("usd_foil").orEmpty())
 
     return CardEntity(
         id = id,
@@ -471,13 +501,4 @@ private fun mapScryfallJsonToCardEntity(obj: JSONObject, fallbackIndex: Int): Ca
         priceUsd = priceUsd,
         priceUsdFoil = priceUsdFoil
     )
-}
-
-private fun sanitizeScryfallPrice(raw: String): String {
-    val clean = raw.trim()
-    return if (clean.isEmpty() || clean.equals("null", ignoreCase = true)) {
-        "N/D"
-    } else {
-        clean
-    }
 }

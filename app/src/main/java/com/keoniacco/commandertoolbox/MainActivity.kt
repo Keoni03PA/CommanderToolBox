@@ -119,8 +119,6 @@ import java.util.Locale
 import java.util.UUID
 import kotlin.random.Random
 
-private const val SCRYFALL_BULK_URL =
-    "https://data.scryfall.io/oracle-cards/oracle-cards-default.json"
 private const val LOCAL_ASSETS_FOLDER = "cards_db"
 private const val TOTAL_ASSET_CHUNKS = 33
 private const val DEFAULT_ASSET_BG_PATH = "backgrounds/default_bg.jpg"
@@ -594,7 +592,7 @@ class MainActivity : ComponentActivity() {
                 var onlineWorkerCombosCount by remember { mutableIntStateOf(0) }
                 var isSyncingDb by remember { mutableStateOf(true) }
                 var syncProgress by remember { mutableFloatStateOf(0.05f) }
-                var syncStatusMessage by remember { mutableStateOf("Caricamento database locale Scryfall...") }
+                var syncStatusMessage by remember { mutableStateOf("Caricamento database locale...") }
 
                 suspend fun reloadCardsFromDb(): List<CardEntity> {
                     val loaded = try {
@@ -645,7 +643,7 @@ class MainActivity : ComponentActivity() {
                     syncJob = coroutineScope.launch {
                         isSyncingDb = true
                         syncProgress = 0.05f
-                        syncStatusMessage = "Controllo database locale Scryfall..."
+                        syncStatusMessage = "Controllo database locale..."
 
                         try {
                             val existingCount = try {
@@ -655,7 +653,7 @@ class MainActivity : ComponentActivity() {
                             }
 
                             if (forceReimportAssets || existingCount == 0) {
-                                syncStatusMessage = "Importazione pacchetti carte locali Scryfall..."
+                                syncStatusMessage = "Importazione pacchetti carte locali..."
                                 val importedChunks = importExplicitAssetChunks { progress, message ->
                                     syncProgress = (progress * 0.85f).coerceIn(0.05f, 0.85f)
                                     syncStatusMessage = message
@@ -671,7 +669,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             } else {
                                 syncProgress = 0.65f
-                                syncStatusMessage = "Lettura carte dal database locale Scryfall..."
+                                syncStatusMessage = "Lettura carte dal database locale..."
                             }
 
                             syncProgress = 0.88f
@@ -684,34 +682,7 @@ class MainActivity : ComponentActivity() {
                             syncProgress = 0.95f
                             val cards = reloadCardsFromDb()
                             syncProgress = 1.0f
-                            syncStatusMessage = "Database Scryfall locale pronto (${cards.size} carte)"
-                        } catch (e: Exception) {
-                            reloadCardsFromDb()
-                            syncProgress = 1.0f
-                            syncStatusMessage = formatNetworkErrorMessage(e)
-                        }
-
-                        delay(300)
-                        isSyncingDb = false
-                    }
-                }
-
-                fun syncFromRemoteScryfall() {
-                    syncJob?.cancel()
-                    syncJob = coroutineScope.launch {
-                        isSyncingDb = true
-                        syncProgress = 0.10f
-                        syncStatusMessage = "Aggiornamento online da Scryfall in corso..."
-
-                        try {
-                            val imported = importer.syncDatabaseFromUrl(SCRYFALL_BULK_URL) { progress, message ->
-                                syncProgress = progress
-                                syncStatusMessage = message
-                            }
-                            onlineScryfallCardsCount += imported
-                            val cards = reloadCardsFromDb()
-                            syncProgress = 1.0f
-                            syncStatusMessage = "Aggiornamento Scryfall completato (${cards.size} carte)"
+                            syncStatusMessage = "Database locale pronto (${cards.size} carte)"
                         } catch (e: Exception) {
                             reloadCardsFromDb()
                             syncProgress = 1.0f
@@ -744,7 +715,7 @@ class MainActivity : ComponentActivity() {
                         syncProgress = syncProgress,
                         syncStatusMessage = syncStatusMessage,
                         onReloadLocalAssets = { initializeLocalData(forceReimportAssets = true) },
-                        onForceSyncDatabase = ::syncFromRemoteScryfall,
+                        onForceSyncDatabase = { initializeLocalData(forceReimportAssets = true) },
                         onResolveMissingCard = ::resolveMissingCardFromScryfall
                     )
                 }
@@ -873,20 +844,28 @@ fun CommanderToolboxApp(
 @Composable
 private fun DeckEvaluationCard(evaluation: DeckEvaluation) {
     val plFormatted = String.format(Locale.ITALIAN, "%.1f", evaluation.powerLevel)
+    val sb = evaluation.spellbookEstimate
+    val sbBracketLabel = sb?.estimatedBracket?.let { "Bracket $it" }
+        ?: sb?.rawLabel?.takeIf { it.isNotBlank() }
+        ?: "N/D"
+
     Card(
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.secondaryContainer
         ),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(10.dp)) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Bracket Stimato: ${evaluation.bracket}",
+                    text = "Valutazioni Deck",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSecondaryContainer
@@ -898,28 +877,64 @@ private fun DeckEvaluationCard(evaluation: DeckEvaluation) {
                     color = MaterialTheme.colorScheme.primary
                 )
             }
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "Bracket: ${evaluation.bracketReason}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSecondaryContainer
-            )
-            evaluation.spellbookEstimate?.let { sb ->
-                val sbSummary = sb.estimatedBracket?.let { "Bracket $it" }
-                    ?: sb.rawLabel.ifBlank { "Analisi completata" }
-                val extraDetail = sb.reason.ifBlank {
-                    if (sb.comboTitles.isNotEmpty()) "Combo Spellbook: ${sb.comboTitles.size}" else ""
+
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(8.dp)) {
+                    Text(
+                        text = "1. Bracket Locale: Bracket ${evaluation.localBracket}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = evaluation.localBracketReason,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
-                Text(
-                    text = if (extraDetail.isNotBlank()) {
-                        "Commander Spellbook: $sbSummary • $extraDetail"
-                    } else {
-                        "Commander Spellbook: $sbSummary"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                )
             }
+
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(8.dp)) {
+                    Text(
+                        text = "2. Commander Spellbook: $sbBracketLabel",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (sb == null) {
+                        Text(
+                            text = "Stima non disponibile o richiesta non completata.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        if (sb.reason.isNotBlank()) {
+                            Text(
+                                text = sb.reason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (sb.comboTitles.isNotEmpty()) {
+                            Text(
+                                text = "Combo Spellbook (${sb.comboTitles.size}): ${sb.comboTitles.joinToString(", ")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
             if (evaluation.gameChangersCount > 0) {
                 Text(
                     text = "Game Changers rilevati: ${evaluation.gameChangersCount}",
@@ -928,7 +943,7 @@ private fun DeckEvaluationCard(evaluation: DeckEvaluation) {
                     color = MaterialTheme.colorScheme.onSecondaryContainer
                 )
             }
-            Spacer(modifier = Modifier.height(2.dp))
+
             Text(
                 text = "Power Level: ${evaluation.powerLevelReason}",
                 style = MaterialTheme.typography.labelSmall,
@@ -1973,7 +1988,7 @@ private fun DecklistImportAndSaveDialog(
                                 if (isResolvingMissingCards) {
                                     "Recupero nomi alternativi da Scryfall..."
                                 } else {
-                                    "Analizzando e cercando combo..."
+                                    "Analizzando bracket e power level..."
                                 }
                             )
                         } else {
@@ -2016,7 +2031,7 @@ private fun DecklistImportAndSaveDialog(
                                 CircularProgressIndicator(modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    "Ricerca combo e stima bracket...",
+                                    "Recupero dati per stima bracket e power level...",
                                     style = MaterialTheme.typography.bodySmall
                                 )
                             }
@@ -3598,7 +3613,7 @@ private fun SettingsPage(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Carte dal database locale di Scryfall: $localScryfallCardsCount",
+                        text = "Carte dal database locale: $localScryfallCardsCount",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
@@ -3606,7 +3621,7 @@ private fun SettingsPage(
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        text = "Combo a 2 carte in locale da Scryfall: $localTwoCardCombosCount",
+                        text = "Combo a 2 carte in locale: $localTwoCardCombosCount",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
@@ -3630,7 +3645,7 @@ private fun SettingsPage(
                             Text("Ricarica Asset")
                         }
                         Button(onClick = onSyncDatabase) {
-                            Text("Aggiorna da Scryfall")
+                            Text("Reimporta Locale")
                         }
                     }
                 }

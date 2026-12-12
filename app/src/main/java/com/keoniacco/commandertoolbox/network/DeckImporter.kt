@@ -7,6 +7,7 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Locale
 
 data class ImportedDeckData(
     val deckName: String?,
@@ -19,9 +20,46 @@ interface DeckImporter {
     suspend fun fetchDecklist(urlOrId: String): Result<ImportedDeckData>
 }
 
+private const val APP_USER_AGENT = "CommanderToolbox/2.0"
+private const val BROWSER_USER_AGENT =
+    "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+private data class HttpResponsePayload(
+    val code: Int,
+    val body: String
+)
+
+private fun executeHttpGet(
+    urlString: String,
+    headers: Map<String, String>,
+    connectTimeoutMs: Int = 15000,
+    readTimeoutMs: Int = 20000
+): HttpResponsePayload {
+    var connection: HttpURLConnection? = null
+    return try {
+        connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
+            instanceFollowRedirects = true
+            requestMethod = "GET"
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+        }
+
+        val code = connection.responseCode
+        val body = try {
+            connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } catch (_: Exception) {
+            connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        }
+
+        HttpResponsePayload(code = code, body = body)
+    } finally {
+        connection?.disconnect()
+    }
+}
+
 private object WorkerDeckProxyClient {
     const val DEFAULT_WORKER_PROXY_URL = "https://commander-toolbox-decks.palumbo-g-manuel.workers.dev"
-    private const val USER_AGENT = "CommanderToolbox/2.0"
 
     fun fetchFromWorker(
         proxyBaseUrl: String,
@@ -33,40 +71,31 @@ private object WorkerDeckProxyClient {
             return Result.failure(IllegalStateException("URL proxy Worker non configurato"))
         }
 
-        var connection: HttpURLConnection? = null
         return try {
             val encodedProvider = URLEncoder.encode(provider, "UTF-8")
             val encodedDeck = URLEncoder.encode(deckIdentifier.trim(), "UTF-8")
             val endpoint = "$cleanBase?provider=$encodedProvider&deck=$encodedDeck"
 
-            connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15000
-                readTimeout = 20000
-                instanceFollowRedirects = true
-                requestMethod = "GET"
-                setRequestProperty("User-Agent", USER_AGENT)
-                setRequestProperty("Accept", "application/json")
-            }
+            val response = executeHttpGet(
+                urlString = endpoint,
+                headers = mapOf(
+                    "User-Agent" to APP_USER_AGENT,
+                    "Accept" to "application/json"
+                )
+            )
 
-            val code = connection.responseCode
-            val body = try {
-                connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            } catch (_: Exception) {
-                connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            }
-
-            if (code != HttpURLConnection.HTTP_OK) {
-                val serverError = extractWorkerError(body)
+            if (response.code != HttpURLConnection.HTTP_OK) {
+                val serverError = extractWorkerError(response.body)
                 return Result.failure(
-                    IllegalStateException(serverError ?: "HTTP $code dal proxy Worker")
+                    IllegalStateException(serverError ?: "HTTP ${response.code} dal proxy Worker")
                 )
             }
 
-            if (body.isBlank()) {
+            val trimmed = response.body.trim()
+            if (trimmed.isEmpty()) {
                 return Result.failure(IllegalStateException("Risposta vuota dal Worker"))
             }
 
-            val trimmed = body.trim()
             if (trimmed.startsWith("{")) {
                 val obj = JSONObject(trimmed)
                 val deckName = obj.optString("deckName")
@@ -96,8 +125,6 @@ private object WorkerDeckProxyClient {
             }
         } catch (e: Exception) {
             Result.failure(e)
-        } finally {
-            connection?.disconnect()
         }
     }
 
@@ -119,11 +146,13 @@ class MoxfieldDeckImporter(
 ) : DeckImporter {
     override val sourceName: String = "Moxfield"
 
+    private val deckUrlRegex = Regex("""moxfield\.com/decks/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+    private val deckIdRegex = Regex("""[A-Za-z0-9_-]{6,}""")
+
     override fun canHandle(urlOrId: String): Boolean {
         val trimmed = urlOrId.trim()
         if (trimmed.isEmpty()) return false
-        if (trimmed.contains("moxfield.com/decks/", ignoreCase = true)) return true
-        return extractDeckId(trimmed) != null
+        return trimmed.contains("moxfield.com/decks/", ignoreCase = true) || extractDeckId(trimmed) != null
     }
 
     override suspend fun fetchDecklist(urlOrId: String): Result<ImportedDeckData> =
@@ -165,32 +194,24 @@ class MoxfieldDeckImporter(
         }
 
     private fun fetchFromDirectUrl(apiUrl: String): Result<String> {
-        var connection: HttpURLConnection? = null
         return try {
-            connection = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15000
-                readTimeout = 20000
-                instanceFollowRedirects = true
-                requestMethod = "GET"
-                setRequestProperty(
-                    "User-Agent",
-                    "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+            val response = executeHttpGet(
+                urlString = apiUrl,
+                headers = mapOf(
+                    "User-Agent" to BROWSER_USER_AGENT,
+                    "Accept" to "application/json, text/plain, */*",
+                    "Accept-Language" to "en-US,en;q=0.9,it;q=0.8",
+                    "Referer" to "https://moxfield.com/",
+                    "Origin" to "https://moxfield.com"
                 )
-                setRequestProperty("Accept", "application/json, text/plain, */*")
-                setRequestProperty("Accept-Language", "en-US,en;q=0.9,it;q=0.8")
-                setRequestProperty("Referer", "https://moxfield.com/")
-                setRequestProperty("Origin", "https://moxfield.com")
+            )
+            if (response.code != HttpURLConnection.HTTP_OK) {
+                Result.failure(IllegalStateException("HTTP ${response.code} da Moxfield"))
+            } else {
+                Result.success(response.body)
             }
-
-            val code = connection.responseCode
-            if (code != HttpURLConnection.HTTP_OK) {
-                return Result.failure(IllegalStateException("HTTP $code da Moxfield"))
-            }
-            Result.success(connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
         } catch (e: Exception) {
             Result.failure(e)
-        } finally {
-            connection?.disconnect()
         }
     }
 
@@ -206,8 +227,7 @@ class MoxfieldDeckImporter(
                 val key = keys.next()
                 val entryObj = boardObj.optJSONObject(key) ?: continue
                 val qty = entryObj.optInt("quantity", 1).coerceAtLeast(1)
-                val cardObj = entryObj.optJSONObject("card")
-                val cardName = cardObj?.optString("name")?.takeIf { it.isNotBlank() }
+                val cardName = entryObj.optJSONObject("card")?.optString("name")?.takeIf { it.isNotBlank() }
                     ?: entryObj.optString("cardName").takeIf { it.isNotBlank() }
                 if (!cardName.isNullOrBlank()) {
                     val cleanName = cardName.trim()
@@ -216,18 +236,12 @@ class MoxfieldDeckImporter(
             }
         }
 
-        val boardsObj = root.optJSONObject("boards")
-        if (boardsObj != null) {
-            appendBoard(boardsObj.optJSONObject("commanders"))
-            appendBoard(boardsObj.optJSONObject("companions"))
-            appendBoard(boardsObj.optJSONObject("mainboard"))
-        } else {
-            appendBoard(root.optJSONObject("commanders"))
-            appendBoard(root.optJSONObject("companions"))
-            appendBoard(root.optJSONObject("mainboard"))
+        val boardsSource = root.optJSONObject("boards") ?: root
+        listOf("commanders", "companions", "mainboard").forEach { boardName ->
+            appendBoard(boardsSource.optJSONObject(boardName))
         }
 
-        val lines = quantitiesByCard.map { (name, qty) -> "$qty$name" }
+        val lines = quantitiesByCard.map { (name, qty) -> "$qty $name" }
         if (lines.isEmpty()) {
             return Result.failure(IllegalStateException("Nessuna carta trovata nel deck Moxfield"))
         }
@@ -243,14 +257,12 @@ class MoxfieldDeckImporter(
     private fun extractDeckId(input: String): String? {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) return null
-        val regex = Regex("""moxfield\.com/decks/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
-        val match = regex.find(trimmed)
-        if (match != null) return match.groupValues[1]
+        deckUrlRegex.find(trimmed)?.groupValues?.get(1)?.let { return it }
         if (
             !trimmed.contains("/") &&
             !trimmed.contains(" ") &&
             !trimmed.contains("\n") &&
-            trimmed.matches(Regex("""[A-Za-z0-9_-]{6,}"""))
+            trimmed.matches(deckIdRegex)
         ) {
             return trimmed
         }
@@ -263,11 +275,13 @@ class ArchidektDeckImporter(
 ) : DeckImporter {
     override val sourceName: String = "Archidekt"
 
+    private val deckUrlRegex = Regex("""archidekt\.com/decks/(\d+)""", RegexOption.IGNORE_CASE)
+    private val deckIdRegex = Regex("""\d{3,}""")
+
     override fun canHandle(urlOrId: String): Boolean {
         val trimmed = urlOrId.trim()
         if (trimmed.isEmpty()) return false
-        if (trimmed.contains("archidekt.com/decks/", ignoreCase = true)) return true
-        return extractDeckId(trimmed) != null
+        return trimmed.contains("archidekt.com/decks/", ignoreCase = true) || extractDeckId(trimmed) != null
     }
 
     override suspend fun fetchDecklist(urlOrId: String): Result<ImportedDeckData> =
@@ -278,36 +292,26 @@ class ArchidektDeckImporter(
                 )
 
             val apiUrl = "https://archidekt.com/api/decks/$deckId/"
-            var connection: HttpURLConnection? = null
             var lastError: Throwable = IllegalStateException("Impossibile contattare Archidekt")
 
             try {
-                connection = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 15000
-                    readTimeout = 20000
-                    instanceFollowRedirects = true
-                    requestMethod = "GET"
-                    setRequestProperty(
-                        "User-Agent",
-                        "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                val response = executeHttpGet(
+                    urlString = apiUrl,
+                    headers = mapOf(
+                        "User-Agent" to BROWSER_USER_AGENT,
+                        "Accept" to "application/json",
+                        "Referer" to "https://archidekt.com/"
                     )
-                    setRequestProperty("Accept", "application/json")
-                    setRequestProperty("Referer", "https://archidekt.com/")
-                }
-
-                val code = connection.responseCode
-                if (code == HttpURLConnection.HTTP_OK) {
-                    val rawJson = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    val parsed = parseArchidektDeckJson(rawJson)
+                )
+                if (response.code == HttpURLConnection.HTTP_OK) {
+                    val parsed = parseArchidektDeckJson(response.body)
                     if (parsed.isSuccess) return@withContext parsed
                     lastError = parsed.exceptionOrNull() ?: lastError
                 } else {
-                    lastError = IllegalStateException("HTTP $code da Archidekt")
+                    lastError = IllegalStateException("HTTP ${response.code} da Archidekt")
                 }
             } catch (e: Exception) {
                 lastError = e
-            } finally {
-                connection?.disconnect()
             }
 
             if (proxyBaseUrl.isNotBlank()) {
@@ -332,7 +336,7 @@ class ArchidektDeckImporter(
         if (categoriesArray != null) {
             for (i in 0 until categoriesArray.length()) {
                 val catObj = categoriesArray.optJSONObject(i) ?: continue
-                val catName = catObj.optString("name").trim().lowercase()
+                val catName = catObj.optString("name").trim().lowercase(Locale.ROOT)
                 val includedInDeck = catObj.optBoolean("includedInDeck", true)
                 if (!includedInDeck || catName == "sideboard" || catName == "maybeboard") {
                     excludedCategories.add(catName)
@@ -355,7 +359,7 @@ class ArchidektDeckImporter(
             val entryCategories = entryObj.optJSONArray("categories")
             if (entryCategories != null) {
                 for (c in 0 until entryCategories.length()) {
-                    val cat = entryCategories.optString(c).trim().lowercase()
+                    val cat = entryCategories.optString(c).trim().lowercase(Locale.ROOT)
                     if (cat in excludedCategories || cat == "sideboard" || cat == "maybeboard") {
                         isExcluded = true
                         break
@@ -381,9 +385,10 @@ class ArchidektDeckImporter(
             }
         }
 
-        val lines = ArrayList<String>(commanderQuantities.size + mainboardQuantities.size)
-        commanderQuantities.forEach { (name, qty) -> lines.add("$qty$name") }
-        mainboardQuantities.forEach { (name, qty) -> lines.add("$qty$name") }
+        val lines = buildList(commanderQuantities.size + mainboardQuantities.size) {
+            commanderQuantities.forEach { (name, qty) -> add("$qty $name") }
+            mainboardQuantities.forEach { (name, qty) -> add("$qty $name") }
+        }
 
         if (lines.isEmpty()) {
             return Result.failure(IllegalStateException("Nessuna carta valida trovata nel deck Archidekt"))
@@ -400,9 +405,8 @@ class ArchidektDeckImporter(
     private fun extractDeckId(input: String): String? {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) return null
-        val urlRegex = Regex("""archidekt\.com/decks/(\d+)""", RegexOption.IGNORE_CASE)
-        urlRegex.find(trimmed)?.groupValues?.get(1)?.let { return it }
-        if (trimmed.matches(Regex("""\d{3,}"""))) return trimmed
+        deckUrlRegex.find(trimmed)?.groupValues?.get(1)?.let { return it }
+        if (trimmed.matches(deckIdRegex)) return trimmed
         return null
     }
 }
@@ -412,11 +416,14 @@ class TappedOutDeckImporter(
 ) : DeckImporter {
     override val sourceName: String = "TappedOut"
 
+    private val deckUrlRegex = Regex("""tappedout\.net/mtg-decks/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+    private val qtyRegex = Regex("""^(\d+)x?\s+(.+)$""", RegexOption.IGNORE_CASE)
+    private val starTagRegex = Regex("""\*[^*]+\*""")
+
     override fun canHandle(urlOrId: String): Boolean {
         val trimmed = urlOrId.trim()
         if (trimmed.isEmpty()) return false
-        return trimmed.contains("tappedout.net/mtg-decks/", ignoreCase = true) ||
-            trimmed.contains("tappedout.net/mtg-decks/", ignoreCase = false)
+        return trimmed.contains("tappedout.net/mtg-decks/", ignoreCase = true)
     }
 
     override suspend fun fetchDecklist(urlOrId: String): Result<ImportedDeckData> =
@@ -427,36 +434,26 @@ class TappedOutDeckImporter(
                 )
 
             val exportUrl = "https://tappedout.net/mtg-decks/$slug/?fmt=txt"
-            var connection: HttpURLConnection? = null
             var lastError: Throwable = IllegalStateException("Impossibile contattare TappedOut")
 
             try {
-                connection = (URL(exportUrl).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 15000
-                    readTimeout = 20000
-                    instanceFollowRedirects = true
-                    requestMethod = "GET"
-                    setRequestProperty(
-                        "User-Agent",
-                        "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                val response = executeHttpGet(
+                    urlString = exportUrl,
+                    headers = mapOf(
+                        "User-Agent" to BROWSER_USER_AGENT,
+                        "Accept" to "text/plain, text/html, */*",
+                        "Referer" to "https://tappedout.net/mtg-decks/$slug/"
                     )
-                    setRequestProperty("Accept", "text/plain, text/html, */*")
-                    setRequestProperty("Referer", "https://tappedout.net/mtg-decks/$slug/")
-                }
-
-                val code = connection.responseCode
-                if (code == HttpURLConnection.HTTP_OK) {
-                    val rawText = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    val parsed = parseTappedOutTxtResponse(rawText, slug)
+                )
+                if (response.code == HttpURLConnection.HTTP_OK) {
+                    val parsed = parseTappedOutTxtResponse(response.body, slug)
                     if (parsed.isSuccess) return@withContext parsed
                     lastError = parsed.exceptionOrNull() ?: lastError
                 } else {
-                    lastError = IllegalStateException("HTTP $code da TappedOut")
+                    lastError = IllegalStateException("HTTP ${response.code} da TappedOut")
                 }
             } catch (e: Exception) {
                 lastError = e
-            } finally {
-                connection?.disconnect()
             }
 
             if (proxyBaseUrl.isNotBlank()) {
@@ -473,8 +470,9 @@ class TappedOutDeckImporter(
         }
 
     private fun parseTappedOutTxtResponse(rawText: String, slug: String): Result<ImportedDeckData> {
-        if (rawText.trimStart().startsWith("<!DOCTYPE html", ignoreCase = true) ||
-            rawText.trimStart().startsWith("<html", ignoreCase = true)
+        val start = rawText.trimStart()
+        if (start.startsWith("<!DOCTYPE html", ignoreCase = true) ||
+            start.startsWith("<html", ignoreCase = true)
         ) {
             return Result.failure(
                 IllegalStateException("Deck TappedOut privato o protetto da verifica browser")
@@ -506,15 +504,12 @@ class TappedOutDeckImporter(
     private fun parseTappedOutTxtExport(rawText: String): List<String> {
         val result = ArrayList<String>()
         var inExcludedSection = false
-        val qtyRegex = Regex("""^(\d+)x?\s+(.+)$""", RegexOption.IGNORE_CASE)
 
         rawText.lineSequence().forEach { rawLine ->
             val trimmed = rawLine.trim()
-            if (trimmed.isEmpty()) {
-                return@forEach
-            }
+            if (trimmed.isEmpty()) return@forEach
 
-            val lowerHeader = trimmed.trimEnd(':').lowercase()
+            val lowerHeader = trimmed.trimEnd(':').lowercase(Locale.ROOT)
             when (lowerHeader) {
                 "sideboard", "maybeboard", "acquireboard" -> {
                     inExcludedSection = true
@@ -531,7 +526,7 @@ class TappedOutDeckImporter(
             }
 
             val withoutTags = trimmed
-                .replace(Regex("""\*[^*]+\*"""), "")
+                .replace(starTagRegex, "")
                 .substringBefore(" (")
                 .substringBefore(" [")
                 .trim()
@@ -541,7 +536,7 @@ class TappedOutDeckImporter(
                 val qty = match.groupValues[1].toIntOrNull()?.coerceAtLeast(1) ?: 1
                 val cardName = match.groupValues[2].trim()
                 if (cardName.isNotEmpty()) {
-                    result.add("$qty$cardName")
+                    result.add("$qty $cardName")
                 }
             } else if (withoutTags.isNotEmpty()) {
                 result.add("1 $withoutTags")
@@ -552,8 +547,7 @@ class TappedOutDeckImporter(
     }
 
     private fun extractDeckSlug(input: String): String? {
-        val regex = Regex("""tappedout\.net/mtg-decks/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
-        return regex.find(input.trim())?.groupValues?.get(1)
+        return deckUrlRegex.find(input.trim())?.groupValues?.get(1)
     }
 }
 

@@ -18,6 +18,8 @@ object RulingsCatalog {
     @Volatile
     private var cachedRulings: Map<String, List<OfflineCardRuling>>? = null
 
+    private val multiSpaceRegex = Regex("""\s+""")
+
     private val candidateAssetNames = listOf(
         "rulings/rulings_commander.json",
         "rulings/ruling.json",
@@ -25,12 +27,27 @@ object RulingsCatalog {
         "ruling.json"
     )
 
+    private fun normalizeCardKey(raw: String): String =
+        raw
+            .replace("’", "'")
+            .replace("‘", "'")
+            .replace("`", "'")
+            .replace("´", "'")
+            .replace(multiSpaceRegex, " ")
+            .trim()
+            .lowercase(Locale.ROOT)
+
+    private fun JSONObject.optFirstNonBlank(vararg keys: String): String =
+        keys.firstNotNullOfOrNull { key ->
+            optString(key).trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+        }.orEmpty()
+
     suspend fun getRulingsForCard(
         context: Context,
         cardName: String
     ): List<OfflineCardRuling>? = withContext(Dispatchers.IO) {
         val map = getOrLoadMap(context) ?: return@withContext null
-        val normalized = cardName.trim().lowercase(Locale.ROOT)
+        val normalized = normalizeCardKey(cardName)
         if (normalized.isEmpty()) return@withContext emptyList()
 
         map[normalized]
@@ -74,32 +91,24 @@ object RulingsCatalog {
 
             while (keys.hasNext()) {
                 val rawKey = keys.next()
-                val normKey = rawKey.trim().lowercase(Locale.ROOT)
+                val normKey = normalizeCardKey(rawKey)
+                if (normKey.isEmpty()) continue
+
                 val arr: JSONArray = root.optJSONArray(rawKey) ?: continue
-                val list = ArrayList<OfflineCardRuling>(arr.length())
+                val list = buildList(arr.length()) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val comment = item.optFirstNonBlank("c", "comment")
+                        if (comment.isEmpty()) continue
 
-                for (i in 0 until arr.length()) {
-                    val item = arr.optJSONObject(i) ?: continue
-                    val comment = item.optString("c")
-                        .ifBlank { item.optString("comment") }
-                        .trim()
-                    if (comment.isEmpty()) continue
-
-                    val source = item.optString("s")
-                        .ifBlank { item.optString("source") }
-                        .trim()
-                        .uppercase(Locale.ROOT)
-                    val publishedAt = item.optString("d")
-                        .ifBlank { item.optString("published_at") }
-                        .trim()
-
-                    list.add(
-                        OfflineCardRuling(
-                            source = source,
-                            publishedAt = publishedAt,
-                            comment = comment
+                        add(
+                            OfflineCardRuling(
+                                source = item.optFirstNonBlank("s", "source").uppercase(Locale.ROOT),
+                                publishedAt = item.optFirstNonBlank("d", "published_at"),
+                                comment = comment
+                            )
                         )
-                    )
+                    }
                 }
 
                 if (list.isNotEmpty()) {

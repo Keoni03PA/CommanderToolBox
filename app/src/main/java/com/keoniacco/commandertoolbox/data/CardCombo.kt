@@ -22,7 +22,16 @@ data class CardCombo(
 object ComboCatalog {
     const val DEFAULT_WORKER_URL =
         "https://commander-toolbox-decks.palumbo-g-manuel.workers.dev"
+
     private const val USER_AGENT = "CommanderToolbox/2.0.0"
+
+    private val multiSpaceRegex = Regex("""\s+""")
+    private val comboAssetFiles = listOf(
+        "combos/two_card_combos.json",
+        "combos/combos_2_cards.json",
+        "combos/combos.json"
+    )
+    private val comboRootArrayKeys = listOf("combos", "data", "results")
 
     @Volatile
     private var cachedOrderedLists: List<List<CardCombo>>? = null
@@ -30,28 +39,39 @@ object ComboCatalog {
     @Volatile
     private var cachedAllCombos: List<CardCombo>? = null
 
-    private fun normalize(raw: String): String {
-        return raw
+    private fun normalize(raw: String): String =
+        raw
             .replace("’", "'")
             .replace("‘", "'")
             .replace("`", "'")
             .replace("´", "'")
-            .replace(Regex("""\s+"""), " ")
+            .replace(multiSpaceRegex, " ")
             .trim()
             .lowercase(Locale.ROOT)
-    }
 
     private fun nameVariants(raw: String): Set<String> {
         val clean = raw.trim()
         if (clean.isEmpty()) return emptySet()
-        val set = LinkedHashSet<String>(4)
-        set.add(normalize(clean))
+
         val front = clean.substringBefore(" // ").substringBefore("/").trim()
-        if (front.isNotEmpty()) {
-            set.add(normalize(front))
+        return buildSet(2) {
+            add(normalize(clean))
+            if (front.isNotEmpty()) {
+                add(normalize(front))
+            }
         }
-        return set
     }
+
+    private fun CardCombo.pairKey(): String =
+        "${normalize(card1)}|${normalize(card2)}"
+
+    private fun CardCombo.dedupKey(): String =
+        id.trim().ifEmpty { "${pairKey()}|${normalize(name)}" }
+
+    private fun JSONObject.optFirstNonBlank(vararg keys: String): String =
+        keys.firstNotNullOfOrNull { key ->
+            optString(key).trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+        }.orEmpty()
 
     /**
      * Carica le liste ordinate di combo a 2 carte dal catalogo locale (assets/combos).
@@ -64,34 +84,20 @@ object ComboCatalog {
             cachedOrderedLists?.let { return@withContext it }
         }
 
-        val candidateFiles = listOf(
-            "combos/two_card_combos.json",
-            "combos/combos_2_cards.json",
-            "combos/combos.json"
-        )
-
-        val buckets = mutableListOf<List<CardCombo>>()
-        for (path in candidateFiles) {
+        val buckets = comboAssetFiles.mapNotNull { path ->
             try {
-                val jsonText = context.assets.open(path).bufferedReader(Charsets.UTF_8).use {
-                    it.readText()
-                }
-                val parsed = parseCombosJson(jsonText)
-                if (parsed.isNotEmpty()) {
-                    buckets.add(parsed)
-                }
+                val jsonText = context.assets.open(path).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                parseCombosJson(jsonText).takeIf { it.isNotEmpty() }
             } catch (_: FileNotFoundException) {
-                // File assente: prosegue
+                null
             } catch (_: Exception) {
-                // JSON non valido o vuoto: prosegue
+                null
             }
         }
 
         val result = buckets.toList()
         cachedOrderedLists = result
-        cachedAllCombos = result.flatten().distinctBy { combo ->
-            combo.id.ifBlank { "${normalize(combo.card1)}|${normalize(combo.card2)}|${normalize(combo.name)}" }
-        }
+        cachedAllCombos = result.flatten().distinctBy { it.dedupKey() }
         result
     }
 
@@ -118,46 +124,34 @@ object ComboCatalog {
     ): List<CardCombo> = withContext(Dispatchers.IO) {
         if (cardNames.isEmpty()) return@withContext emptyList()
 
-        val targetVariants: Set<String> = cardNames
-            .flatMap { nameVariants(it) }
+        val targetVariants = cardNames
+            .flatMap(::nameVariants)
             .filter { it.isNotBlank() }
             .toSet()
 
         if (targetVariants.isEmpty()) return@withContext emptyList()
 
-        val allLocal = loadAllCombos(context, forceReload = false)
-        allLocal.filter { combo ->
-            val c1Vars = nameVariants(combo.card1)
-            val c2Vars = nameVariants(combo.card2)
-            val hasCard1 = c1Vars.any { it in targetVariants }
-            val hasCard2 = c2Vars.any { it in targetVariants }
-            hasCard1 && hasCard2
-        }.distinctBy { combo ->
-            combo.id.ifBlank { "${normalize(combo.card1)}|${normalize(combo.card2)}" }
-        }
+        loadAllCombos(context, forceReload = false)
+            .filter { combo ->
+                val hasCard1 = nameVariants(combo.card1).any { it in targetVariants }
+                val hasCard2 = nameVariants(combo.card2).any { it in targetVariants }
+                hasCard1 && hasCard2
+            }
+            .distinctBy { it.id.trim().ifEmpty { it.pairKey() } }
     }
 
     /**
      * Interrogazione online delle combo tramite Cloudflare Worker.
-     * Pensata per essere già collegata al worker anche prima che l'endpoint / route combo
-     * sia completamente configurato lato Worker: in caso di risposta non ancora pronta
-     * o vuota restituisce Result.success(emptyList()) senza bloccare il flusso locale.
+     * In caso di endpoint non ancora configurato (es. 404/501) o risposta vuota
+     * restituisce Result.success(emptyList()) senza bloccare il flusso locale.
      */
     suspend fun findOnlineCombosViaWorker(
         cardNames: Set<String>,
         workerUrl: String = DEFAULT_WORKER_URL
     ): Result<List<CardCombo>> = withContext(Dispatchers.IO) {
-        val cleanNames = cardNames
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-
-        if (cleanNames.isEmpty()) {
-            return@withContext Result.success(emptyList())
-        }
-
+        val cleanNames = cardNames.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         val cleanWorker = workerUrl.trim().trimEnd('/')
-        if (cleanWorker.isEmpty()) {
+        if (cleanNames.isEmpty() || cleanWorker.isEmpty()) {
             return@withContext Result.success(emptyList())
         }
 
@@ -175,9 +169,7 @@ object ComboCatalog {
                 setRequestProperty("Accept", "application/json")
             }
 
-            val code = connection.responseCode
-            if (code !in 200..299) {
-                // Worker non ancora impostato per le combo (es. 404/501): ritorna lista vuota gestita
+            if (connection.responseCode !in 200..299) {
                 return@withContext Result.success(emptyList())
             }
 
@@ -186,8 +178,7 @@ object ComboCatalog {
                 return@withContext Result.success(emptyList())
             }
 
-            val parsed = parseCombosJson(body)
-            Result.success(parsed)
+            Result.success(parseCombosJson(body))
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -216,47 +207,28 @@ object ComboCatalog {
             trimmed.startsWith("[") -> JSONArray(trimmed)
             trimmed.startsWith("{") -> {
                 val obj = JSONObject(trimmed)
-                obj.optJSONArray("combos")
-                    ?: obj.optJSONArray("data")
-                    ?: obj.optJSONArray("results")
-                    ?: JSONArray()
+                comboRootArrayKeys.firstNotNullOfOrNull(obj::optJSONArray) ?: JSONArray()
             }
             else -> JSONArray()
         }
 
-        val out = ArrayList<CardCombo>(array.length())
-        for (i in 0 until array.length()) {
-            val item = array.optJSONObject(i) ?: continue
-            val card1 = item.optString("card1")
-                .ifBlank { item.optString("card_1") }
-                .ifBlank { item.optString("firstCard") }
-                .trim()
-            val card2 = item.optString("card2")
-                .ifBlank { item.optString("card_2") }
-                .ifBlank { item.optString("secondCard") }
-                .trim()
+        return buildList(array.length()) {
+            for (i in 0 until array.length()) {
+                val item = array.optJSONObject(i) ?: continue
+                val card1 = item.optFirstNonBlank("card1", "card_1", "firstCard")
+                val card2 = item.optFirstNonBlank("card2", "card_2", "secondCard")
+                if (card1.isEmpty() || card2.isEmpty()) continue
 
-            if (card1.isEmpty() || card2.isEmpty()) continue
-
-            val id = item.optString("id").trim()
-            val name = item.optString("name")
-                .ifBlank { item.optString("title") }
-                .trim()
-            val explanation = item.optString("explanation")
-                .ifBlank { item.optString("description") }
-                .ifBlank { item.optString("steps") }
-                .trim()
-
-            out.add(
-                CardCombo(
-                    id = id,
-                    name = name,
-                    card1 = card1,
-                    card2 = card2,
-                    explanation = explanation
+                add(
+                    CardCombo(
+                        id = item.optFirstNonBlank("id"),
+                        name = item.optFirstNonBlank("name", "title"),
+                        card1 = card1,
+                        card2 = card2,
+                        explanation = item.optFirstNonBlank("explanation", "description", "steps")
+                    )
                 )
-            )
+            }
         }
-        return out
     }
 }
